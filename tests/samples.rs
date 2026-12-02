@@ -531,7 +531,9 @@ fn samples_strict_validation() {
     assert!(disks("data after the directory end marker") >= 2);
     assert!(disks("image shorter than its disk") >= 40);
     // The independent survey found 48 OS-9 disks with link counts of 0 and
-    // 5 with dates that aren't dates.
+    // 5 with dates that aren't dates; one of those has only a creation date of
+    // zero beside a good modified date, which the real `format` writes for the
+    // root directory, so it is not counted here.
     assert_eq!(disks("OS-9 link counts not kept (0)"), 48);
-    assert!(disks("OS-9 file dates that aren't dates") >= 5);
+    assert!(disks("OS-9 file dates that aren't dates") >= 4);
 }

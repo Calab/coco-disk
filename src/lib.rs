@@ -1,7 +1,8 @@
 //! Read and write TRS-80 Color Computer and Dragon disk images, and the
 //! files on them. Work in progress: the disk image containers (raw, JVC,
-//! VDK and DMK) are done, and RS-DOS files can be listed, read, written, renamed
-//! and deleted; OS-9 and DragonDOS are to come.
+//! VDK and DMK) are done, and RS-DOS and OS-9 disks can be made, checked, and
+//! have their files listed, read, written, renamed and deleted (OS-9 also has
+//! directories and attributes); DragonDOS is to come.
 //!
 //! The crate does no file I/O: read the image file's bytes, open them,
 //! make changes, then save [`DiskImage::to_bytes`] the way your program

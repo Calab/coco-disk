@@ -1,6 +1,151 @@
 # coco-disk
 
-Work in progress: a Rust library for TRS-80 Color Computer (and Dragon) disk
-images and their file systems (RS-DOS, OS-9 RBF, DragonDOS).
+A Rust library for TRS-80 Color Computer (and Dragon) disk images: raw
+`.DSK`, JVC, VDK and DMK files, and the files on them under **RS-DOS**
+(Disk BASIC) and **OS-9** (RBF, floppy and hard disk images). No
+dependencies.
 
-Licensed under MIT OR Apache-2.0.
+It behaves like the real machines: new files get their sectors the way
+Disk BASIC and OS-9 choose them, and disks it writes have been checked
+in XRoar against the real Disk BASIC ROM and the real OS-9 (sector for
+sector against what they write, DMK tracks included).
+
+**Status:** work in progress, not yet published. RS-DOS and OS-9 are
+done; DragonDOS is next. The API may still change before 1.0. Needs Rust
+1.88 or later.
+
+> **Warning:** use at your own risk. There is no warranty. You are
+> responsible for your own files: keep backups. The authors are not
+> responsible for lost or damaged files, disk images or data.
+
+## Using it
+
+Add it to your `Cargo.toml` (once published):
+
+```toml
+[dependencies]
+coco-disk = "0.1"
+```
+
+Then:
+
+```rust
+use coco_disk::{DiskImage, FileType, Volume, WriteOptions};
+
+let bytes = std::fs::read("GAMES.DSK")?;
+let mut vol = Volume::open(DiskImage::from_bytes(&bytes)?)?;
+
+for entry in vol.list("")? {             // "" is the main directory
+    println!("{:12} {:6} bytes", entry.name_text(), entry.size);
+}
+let program = vol.read("HELLO.BAS")?;
+vol.write("COPY.BAS", &program, &WriteOptions::rsdos(FileType::Basic, false))?;
+
+std::fs::write("GAMES.DSK", vol.image().to_bytes())?;
+```
+
+The library works on the image in memory and does no file I/O of its
+own: your program reads the file, and saves `vol.image().to_bytes()`
+the way it prefers. Every change either succeeds completely or leaves
+the disk as it was.
+
+To see it on a real disk:
+
+```text
+cargo run --example ls -- GAMES.DSK
+```
+
+lists the files, with sizes and types (and on OS-9 attributes, owners and
+dates, and `/`-separated directories), and any problems found on the disk.
+
+## What it does
+
+`Volume` is the main type. For both file systems it can:
+
+- list directories, read files (all or a byte range), write, rename and
+  delete files;
+- on OS-9, make directories and set attributes, owners and dates;
+- check a name before using it, and say whether a file would fit;
+- format blank disks: RS-DOS with 35 or 40 tracks; OS-9 with 35 or 40
+  tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
+  of up to 524,280 sectors, in any container;
+- validate a disk and say what every sector holds (`validate()` reports
+  what would lose data; `validate_strict()` reports every irregularity,
+  with copy-protected disks and the usual oddities of real disks graded
+  apart);
+- say what a disk's file system supports (`features()`).
+
+`DiskImage` gives sector-by-sector access for anything else, and handles
+the containers: raw, JVC (with its header), VDK, and DMK, which is kept
+lossless (sector tables, CRCs, protected tracks) and can be written with
+the CRC recalculated, kept or set. **DragonDOS** and **FLEX** disks are
+recognised, and give sector access only.
+
+Not covered: DragonDOS files (planned), FLEX, HFE and the GIMIX native
+formats, writing double-sided or 80-track RS-DOS disks (they can be read),
+OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
+OS-9 Level 2 allocation (disks from them are read and checked, but writes
+follow what OS-9 Level 1 does).
+
+## Running the examples and tests
+
+Short examples, in `examples/`, each a complete program:
+
+```sh
+cargo run --example ls -- GAMES.DSK                    # list a disk and check it
+cargo run --example extract -- GAMES.DSK HELLO.BAS h.bas  # read a file
+cargo run --example add -- GAMES.DSK HELLO.BAS h.bas   # write a file
+cargo run --example sectors -- GAMES.DSK 17 3          # look at a sector
+cargo run --example new-disk -- NEW.DSK                # make a new disk
+```
+
+And:
+
+```sh
+cargo test                            # the tests
+cargo doc --open                      # the documentation
+```
+
+## Documentation
+
+Every public type and call is documented, most with examples:
+
+```text
+cargo doc --open
+```
+
+The `formats` page in those docs describes the containers and each file
+system byte by byte, including what the real Disk BASIC and OS-9 do when
+they write, and details found on real disks.
+
+## Testing
+
+`cargo test` runs the built-in tests. The tests in `tests/samples.rs`
+also read real disk images from `samples/`. Those images are
+copyrighted, so they aren't in the repository, and a missing folder is
+skipped. The tests in `tests/xroar.rs` and `tests/os9_oracle.rs` replay
+random changes on the real Disk BASIC and OS-9 running in XRoar and
+compare the disks; they need XRoar, its ROMs and some tools that aren't
+in the repository, so they are ignored unless asked for.
+
+## Support
+
+This is maintained in spare time, on a best-effort basis, with no
+promised response times. Bug reports are welcome as GitHub issues; the
+most useful ones say what you did, what you expected, and include a
+small disk image that shows the problem. See `CONTRIBUTING.md` and
+`SECURITY.md`.
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT licence ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+licence, shall be dual licensed as above, without any additional terms or
+conditions.

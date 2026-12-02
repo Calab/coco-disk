@@ -765,11 +765,12 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
             path: path.clone(),
             dir: fd.is_dir(),
             links: u32::from(fd.links),
-            // All zeros is no date at all, which is how a file made
-            // without a clock is left; only a date that is something else
-            // but not a date is odd.
-            dated: (fd.modified == [0; 5] && fd.created == [0; 3])
-                || (fd.modified_time().is_some() && fd.created_time().is_some()),
+            // All zeros is no date at all (a file made without a clock; a
+            // root directory made by `format`, which leaves its creation
+            // date zero); only a date that is something else but not a date
+            // is odd.
+            dated: (fd.modified == [0; 5] || fd.modified_time().is_some())
+                && (fd.created == [0; 3] || fd.created_time().is_some()),
         });
         visited.insert(lsn, id);
         let damaged = |why: String| Problem::Damaged {

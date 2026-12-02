@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Sizes of the source files on the boot disk, `/d0/S<size>`.
-const SIZES: [usize; 9] = [1, 100, 256, 257, 512, 1000, 2000, 5000, 12000];
+const SIZES: [usize; 10] = [1, 100, 256, 257, 512, 1000, 2000, 5000, 12000, 30000];
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -93,6 +93,196 @@ fn apply(vol: &mut Volume, op: &Op, copy_attributes: u8) -> coco_disk::Result<()
             vol.set_attributes(path, Attributes::from_byte(old | bits))
         }
     }
+}
+
+/// Run these shell lines on real OS-9 (from `startup`, with `/d0` the boot disk
+/// holding the sources and `/d1` a blank formatted disk) and give back `/d1`.
+fn real(t: &Tools, tag: &str, lines: &[String]) -> DiskImage {
+    std::fs::create_dir_all(&t.work).unwrap();
+    let (d0, d1) = (
+        t.work.join(format!("{tag}_0.dsk")),
+        t.work.join(format!("{tag}_1.dsk")),
+    );
+    std::fs::write(&d0, &t.base).unwrap();
+    std::fs::write(&d1, &t.blank).unwrap();
+    let toolshed = |args: &[&str]| {
+        let s = Command::new(&t.os9).args(args).output().unwrap();
+        assert!(
+            s.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&s.stderr)
+        );
+    };
+    for n in SIZES {
+        let src = t.work.join(format!("S{n}"));
+        std::fs::write(&src, source(n)).unwrap();
+        toolshed(&[
+            "copy",
+            src.to_str().unwrap(),
+            &format!("{},S{n}", d0.display()),
+        ]);
+    }
+    let startup = t.work.join(format!("{tag}.startup"));
+    std::fs::write(
+        &startup,
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+    toolshed(&[
+        "copy",
+        "-l",
+        "-r",
+        startup.to_str().unwrap(),
+        &format!("{},startup", d0.display()),
+    ]);
+    let status = Command::new(&t.script)
+        .arg(&d0)
+        .arg(&d1)
+        .arg((900 + 20 * lines.len()).to_string())
+        .env("OS9X_WALL", (120 + 10 * lines.len()).to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    DiskImage::from_bytes(&std::fs::read(&d1).unwrap()).unwrap()
+}
+
+/// This crate's disk after these ops, which must all work.
+fn ours(t: &Tools, ops: &[Op]) -> Volume {
+    let mut vol = Volume::open(DiskImage::from_bytes(&t.blank).unwrap()).unwrap();
+    for op in ops {
+        apply(&mut vol, op, 0x0B).unwrap_or_else(|e| panic!("{op:?}: {e}"));
+    }
+    vol
+}
+
+/// Compare this crate's disk with the real one after the same ops; panic with
+/// the first differences if they aren't the same.
+fn assert_same(t: &Tools, tag: &str, ops: &[Op]) {
+    let vol = ours(t, ops);
+    let lines: Vec<String> = ops.iter().map(shell).collect();
+    let theirs = real(t, tag, &lines);
+    let (a, b) = (describe(vol.image()), describe(&theirs));
+    for (x, y) in a.iter().zip(&b).filter(|(x, y)| x != y) {
+        let at = x
+            .bytes()
+            .zip(y.bytes())
+            .position(|(p, q)| p != q)
+            .unwrap_or(0);
+        let from = at.saturating_sub(60);
+        let show = |z: &str| z[from..(at + 60).min(z.len())].to_string();
+        println!(
+            "{tag}: {} differs at {at}\n  ours:   {}\n  theirs: {}",
+            &x[..x.len().min(30)],
+            show(x),
+            show(y)
+        );
+    }
+    assert_eq!(a.len(), b.len(), "{tag}: number of files and directories");
+    assert!(a == b, "{tag}: differs from the real OS-9");
+    assert_eq!(vol.validate_strict().unwrap(), [], "{tag}: our disk");
+    assert_eq!(
+        Volume::open(theirs).unwrap().validate_strict().unwrap(),
+        [],
+        "{tag}: real disk"
+    );
+    println!("{tag}: identical ({} ops)", ops.len());
+}
+
+/// Whether the real OS-9 failed at the op it was given last: a `makdir MARK`
+/// after it (which the shell never reaches once a command fails) is missing.
+fn real_stops_at(t: &Tools, tag: &str, ops: &[Op], failing: &Op) -> bool {
+    let mut lines: Vec<String> = ops.iter().map(shell).collect();
+    lines.push(shell(failing));
+    lines.push("makdir /d1/MARK".into());
+    let theirs = real(t, tag, &lines);
+    !Volume::open(theirs).unwrap().exists("MARK")
+}
+
+#[test]
+#[ignore = "needs XRoar and the OS-9 oracle disks"]
+fn directories_grow_as_real_os9_grows_them() {
+    let Some(t) = tools() else { return };
+    // The root holds 7 sectors of 8 entries, 2 of them `..` and `.`: the 55th
+    // name makes it grow. A new directory grows from 8 sectors at the 65th.
+    let mut ops: Vec<Op> = (0..60).map(|n| Op::Copy(format!("f{n}"), 1)).collect();
+    ops.push(Op::Makdir("D".into()));
+    ops.extend((0..70).map(|n| Op::Copy(format!("D/g{n}"), 1)));
+    ops.extend((0..30).step_by(3).map(|n| Op::Del(format!("f{n}"))));
+    ops.extend((0..5).map(|n| Op::Copy(format!("h{n}"), 100)));
+    assert_same(&t, "growth", &ops);
+}
+
+#[test]
+#[ignore = "needs XRoar and the OS-9 oracle disks"]
+fn full_disk_is_full_when_real_os9_says() {
+    let Some(t) = tools() else { return };
+    // Fill the disk as far as it goes, with the biggest files that fit, then
+    // smaller ones, down to a file of one byte.
+    let mut vol = Volume::open(DiskImage::from_bytes(&t.blank).unwrap()).unwrap();
+    let mut ops = Vec::new();
+    for size in [12000, 5000, 2000, 1000, 512, 257, 256, 100, 1] {
+        while vol.fits("x", size).unwrap() {
+            let op = Op::Copy(format!("F{}", ops.len()), size);
+            apply(&mut vol, &op, 0x0B).unwrap();
+            ops.push(op);
+        }
+    }
+    assert_eq!(vol.free_sectors().unwrap(), 0, "filled to the last sector");
+    assert_same(&t, "full", &ops);
+    // One more file is too many, for the real OS-9 as for this crate.
+    let more = Op::Copy("ONE_MORE".into(), 1);
+    assert!(!vol.fits("ONE_MORE", 1).unwrap());
+    assert!(real_stops_at(&t, "fullmore", &ops, &more));
+    // And one that doesn't fit although there's room for part of it.
+    let vol = ours(&t, &ops[..ops.len() - 3]);
+    let free = vol.free_sectors().unwrap();
+    let too_big = Op::Copy("BIG".into(), 12000);
+    assert!(free < 48 && !vol.fits("BIG", 12000).unwrap(), "{free}");
+    assert!(real_stops_at(
+        &t,
+        "fullbig",
+        &ops[..ops.len() - 3],
+        &too_big
+    ));
+}
+
+#[test]
+#[ignore = "needs XRoar and the OS-9 oracle disks"]
+fn too_fragmented_is_too_fragmented_for_real_os9() {
+    let Some(t) = tools() else { return };
+    // Big files fill most of the disk, then one-byte files (a descriptor and a
+    // sector each) the rest; every other one of those is deleted. That leaves
+    // holes of 2 sectors all over, and none of 8: a file of 118 sectors
+    // would need more than 48 segments of them.
+    let mut vol = Volume::open(DiskImage::from_bytes(&t.blank).unwrap()).unwrap();
+    let mut ops = Vec::new();
+    while vol.free_sectors().unwrap() > 300 {
+        let op = Op::Copy(format!("B{}", ops.len()), 12000);
+        apply(&mut vol, &op, 0x0B).unwrap();
+        ops.push(op);
+    }
+    let mut small = Vec::new();
+    while vol.fits("x", 1).unwrap() {
+        let op = Op::Copy(format!("s{}", small.len()), 1);
+        apply(&mut vol, &op, 0x0B).unwrap();
+        small.push(op.clone());
+        ops.push(op);
+    }
+    for n in (0..small.len()).step_by(2) {
+        let op = Op::Del(format!("s{n}"));
+        apply(&mut vol, &op, 0x0B).unwrap();
+        ops.push(op);
+    }
+    println!(
+        "{} ops, {} sectors free",
+        ops.len(),
+        vol.free_sectors().unwrap()
+    );
+    assert_same(&t, "frag", &ops);
+    let big = Op::Copy("BIG".into(), 30000);
+    let fits = vol.fits("BIG", 30000).unwrap();
+    assert!(!fits, "this crate should find it too fragmented");
+    assert!(real_stops_at(&t, "fragbig", &ops, &big));
 }
 
 struct Rng(u64);
@@ -268,50 +458,8 @@ fn replay(seeds: std::ops::RangeInclusive<u64>) {
     let mut failures = 0;
     for seed in seeds {
         let (ops, vol) = scenario(seed, &t.blank, copy_attributes);
-        let (d0, d1) = (
-            t.work.join(format!("s{seed}_0.dsk")),
-            t.work.join(format!("s{seed}_1.dsk")),
-        );
-        std::fs::write(&d0, &t.base).unwrap();
-        std::fs::write(&d1, &t.blank).unwrap();
-        let toolshed = |args: &[&str]| {
-            let s = Command::new(&t.os9).args(args).output().unwrap();
-            assert!(
-                s.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&s.stderr)
-            );
-        };
-        for n in SIZES {
-            let src = t.work.join(format!("S{n}"));
-            std::fs::write(&src, source(n)).unwrap();
-            toolshed(&[
-                "copy",
-                src.to_str().unwrap(),
-                &format!("{},S{n}", d0.display()),
-            ]);
-        }
-        let startup = t.work.join(format!("s{seed}.startup"));
-        std::fs::write(
-            &startup,
-            ops.iter().map(|o| shell(o) + "\n").collect::<String>(),
-        )
-        .unwrap();
-        toolshed(&[
-            "copy",
-            "-l",
-            "-r",
-            startup.to_str().unwrap(),
-            &format!("{},startup", d0.display()),
-        ]);
-        let status = Command::new(&t.script)
-            .arg(&d0)
-            .arg(&d1)
-            .arg("900")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let theirs = DiskImage::from_bytes(&std::fs::read(&d1).unwrap()).unwrap();
+        let lines: Vec<String> = ops.iter().map(shell).collect();
+        let theirs = real(&t, &format!("s{seed}"), &lines);
         let (a, b) = (describe(vol.image()), describe(&theirs));
         if a == b {
             println!("scenario {seed}: identical ({} ops)", ops.len());
