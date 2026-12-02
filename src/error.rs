@@ -36,6 +36,15 @@ pub enum Error {
         /// The length given.
         got: usize,
     },
+    /// The disk doesn't hold the file system asked for; the text says why.
+    UnknownFileSystem(String),
+    /// The file system's own records don't add up (e.g. a file's granules
+    /// lead off the disk); the text says where.
+    Damaged(String),
+    /// No file of that name.
+    NotFound(String),
+    /// The name breaks the file system's rules; the text says how.
+    BadName(String),
     /// The image can't be changed that way (e.g. a VDK file can't hold
     /// more than 255 tracks); the text says why.
     NotRepresentable(String),
@@ -62,6 +71,10 @@ impl fmt::Display for Error {
             Error::WrongSectorLength { expected, got } => {
                 write!(f, "a sector holds {expected} bytes, but {got} were given")
             }
+            Error::UnknownFileSystem(why) => write!(f, "unknown file system ({why})"),
+            Error::Damaged(why) => write!(f, "damaged: {why}"),
+            Error::NotFound(name) => write!(f, "{name} not found"),
+            Error::BadName(why) => write!(f, "bad name: {why}"),
             Error::NotRepresentable(why) => write!(f, "can't be stored that way: {why}"),
         }
     }

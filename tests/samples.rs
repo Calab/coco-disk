@@ -62,3 +62,41 @@ fn known_samples_are_read_as_expected() {
         }
     }
 }
+
+/// What file system each sample holds, and that every RS-DOS file reads
+/// back at the size its entry says. Run with `--nocapture` to see them.
+#[test]
+fn samples_open_as_volumes() {
+    use coco_disk::{FileSystem, Volume};
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::RsDos {
+            println!("{name}: {}", vol.file_system().name());
+            continue;
+        }
+        let list = vol.list("").unwrap();
+        let damaged = list.iter().filter(|e| e.damaged).count();
+        println!(
+            "{name}: RS-DOS, {} files ({damaged} damaged), {} granules free",
+            list.len(),
+            vol.free_granules().unwrap()
+        );
+        for e in &list {
+            // Some disks have two files of one name; a name finds the first.
+            if list.iter().filter(|o| o.name == e.name).count() > 1 {
+                continue;
+            }
+            match vol.read(&e.name) {
+                Ok(data) => assert_eq!(data.len(), e.size as usize, "{name}: {}", e.name_text()),
+                Err(_) => assert!(
+                    e.damaged,
+                    "{name}: {} unreadable but not damaged",
+                    e.name_text()
+                ),
+            }
+        }
+    }
+}
