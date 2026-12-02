@@ -401,6 +401,62 @@
 //! these: three of the 71 sample disks have runs of them (orphaned files,
 //! left when something deleted their entries without freeing them).
 //!
+//! ## What OS-9 does when it writes
+//! Found by running the real OS-9 Level 1 v2.01 (Tandy) in XRoar, with the
+//! allocation bitmap of a blank disk set to many free maps (OS-9 trusts the
+//! bitmap, as Disk BASIC trusts the FAT), and `copy`, `makdir`, `del`,
+//! `rename` and `attr` doing the work. See `private/tools/os9oracle.py`.
+//!
+//! * **A new file's descriptor** goes in the lowest free sector (cluster).
+//! * **A file's data** is asked for in one request for the whole file when
+//!   its size is known (as `copy` does; a program that writes line by line
+//!   extends the file 8 sectors at a time instead, and, where the next
+//!   sectors are free, in place, so lays it out differently). With *N* sectors
+//!   to place and *SAS* the segment allocation size (`SAS` in the disk's path
+//!   options, 8 on every sample): take the **first run of free sectors of at
+//!   least max(*N*, *SAS*)**, and use *N* of it, from its start (the rest
+//!   stays free). If no run is that long, take the **largest run**, the
+//!   first if several are, whole if it is shorter than *N*, and ask again for
+//!   what is left. So a 4-sector file skips every free run of fewer than 8
+//!   sectors, and a file longer than any run is spread over the largest runs.
+//!   A file of no bytes has a descriptor and no segment.
+//! * **A directory** made by `makdir` gets its descriptor in the lowest free
+//!   sector and a segment of *SAS* sectors by the same rule, kept whole (a
+//!   directory is not trimmed to the sectors it uses). It starts with `..`
+//!   (its parent) and `.` (itself), 64 bytes. A full directory is given a
+//!   further segment of *SAS* sectors (the 65th entry of a 8-sector one, the
+//!   57th of the root's 7). The directory's size is its entries, 32 bytes
+//!   each, and never shrinks.
+//! * **A new directory entry** goes in the first slot whose name starts with
+//!   a zero byte (a deleted file's), else at the end.
+//! * **Deleting a file** zeroes all 29 name bytes of its directory entry
+//!   (the 3-byte descriptor sector stays), sets the descriptor's size to 0 and
+//!   the first segment's count to 0 (its sector number stays) and zeroes the
+//!   rest of the segment list, then frees the descriptor's sector and every
+//!   sector of the segments in the bitmap. Attributes, owner, dates and link
+//!   count in the descriptor are left. The directory doesn't shrink.
+//! * **Renaming** rewrites the entry's name in place. **`attr`** changes only the
+//!   attribute bits asked for.
+//! * **Writing to a name that exists** is an error (OS-9 error 218): `copy`
+//!   and a shell redirection both refuse. Replacing a file is deleting it and
+//!   writing it again.
+//! * A descriptor's **link count** is 1 for a file, and when a name is
+//!   deleted OS-9 counts it down and frees the file only if it reaches 0. A
+//!   count too high, or 0, leaves the space allocated when the name is
+//!   deleted (tried: both removed the entry and freed nothing); one too low
+//!   frees the file while another name still leads to it.
+//! * Dates: OS-9 stamps the descriptor with the system's time; without a
+//!   clock it is whatever the system holds.
+//! * The shell **stops a script at the first command that fails**.
+//!
+//! These OS-9 oddities were tried on the real system, and `copy` and `del`
+//! worked as if nothing were wrong: file descriptor dates that aren't dates,
+//! a disk date that isn't one, `DD.TKS` differing from `DD.SPT`, a bitmap that
+//! covers fewer sectors than the disk, unknown bits in `DD.FMT`. They are
+//! irregularities. (A link count of 0 or too high is not harmless to the
+//! space, as above, but costs no data: an irregularity too. 48 of the sample
+//! disks have link counts of 0.)
+//!
 //! ## Telling it from other disks
 //! A disk is taken to be OS-9 when LSN 0 describes one (a cluster of a power
 //! of two sectors, a root directory within the disk) and the first sector of

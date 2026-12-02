@@ -494,6 +494,12 @@ fn samples_strict_validation() {
                     Oddity::DataAfterEndMarker { .. } => "data after the directory end marker",
                     Oddity::FatBeyondTable => "FAT bytes past the granules",
                     Oddity::ImageShorter { .. } => "image shorter than its disk",
+                    Oddity::LinkCountsNotKept { .. } => "OS-9 link counts not kept (0)",
+                    Oddity::InvalidFileDates { .. } => "OS-9 file dates that aren't dates",
+                    Oddity::InvalidDiskDate => "OS-9 disk date isn't a date",
+                    Oddity::TrackSizeDiffers { .. } => "OS-9 DD.TKS differs from DD.SPT",
+                    Oddity::BitmapShort { .. } => "OS-9 bitmap covers fewer sectors",
+                    Oddity::UnknownFormatBits(_) => "OS-9 unknown DD.FMT bits",
                     _ => "other",
                 },
                 Problem::UnreadableSector { .. } => "sector that can't be read, not in a file",
@@ -520,4 +526,8 @@ fn samples_strict_validation() {
     assert!(disks("spare directory bytes used") >= 6);
     assert!(disks("data after the directory end marker") >= 2);
     assert!(disks("image shorter than its disk") >= 40);
+    // The independent survey found 48 OS-9 disks with link counts of 0 and
+    // 5 with dates that aren't dates.
+    assert_eq!(disks("OS-9 link counts not kept (0)"), 48);
+    assert!(disks("OS-9 file dates that aren't dates") >= 5);
 }

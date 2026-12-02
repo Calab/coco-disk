@@ -57,6 +57,8 @@ pub(crate) struct Lsn0 {
     pub owner: u16,
     pub attributes: u8,
     pub disk_id: u16,
+    /// Sectors a track, as `format` recorded it (DD.TKS).
+    pub tks: u32,
     /// Sides and density (DD.FMT).
     pub format: u8,
     /// Sectors a track (DD.SPT).
@@ -177,6 +179,7 @@ impl<'a> Os9<'a> {
             owner: u16_at(&b, 11) as u16,
             attributes: b[13],
             disk_id: u16_at(&b, 14) as u16,
+            tks: u32::from(b[3]),
             format: b[16],
             spt: u16_at(&b, 17),
             boot: u24_at(&b, 21),

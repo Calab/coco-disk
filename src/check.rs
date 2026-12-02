@@ -12,6 +12,7 @@ use crate::rsdos::{
     self, DIR_SECTORS, DIR_TRACK, FAT_FREE, FAT_SECTOR, FIRST_DIR_SECTOR, Fault, GRANULE_SECTORS,
     RsDos, TRACK_SECTORS,
 };
+use crate::timestamp::Timestamp;
 
 /// What a sector holds, from [`crate::Volume::sector_map`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,40 @@ pub enum Oddity {
     /// `$00` nor `$FF`. Disk BASIC never reads them, and writes them as
     /// zeros.
     FatBeyondTable,
+    /// OS-9: files whose descriptor has a link count of 0, which the tool that
+    /// wrote them (DriveWire's and Becker's) doesn't keep. OS-9 reads them
+    /// fine, but deleting one removes its directory entry and leaves its space
+    /// allocated, because OS-9 only frees a file whose count drops to 0.
+    LinkCountsNotKept {
+        /// How many files.
+        files: u32,
+    },
+    /// OS-9: file descriptors whose dates aren't dates (a month or day of 0).
+    /// OS-9 doesn't care.
+    InvalidFileDates {
+        /// How many descriptors.
+        files: u32,
+    },
+    /// OS-9: the date the disk was made (in LSN 0) isn't a date.
+    InvalidDiskDate,
+    /// OS-9: `DD.TKS` and `DD.SPT`, which both say how many sectors a track
+    /// holds, disagree.
+    TrackSizeDiffers {
+        /// `DD.TKS`.
+        tks: u32,
+        /// `DD.SPT`.
+        spt: u32,
+    },
+    /// OS-9: the allocation bitmap covers fewer sectors than the disk has,
+    /// so the rest can never be allocated.
+    BitmapShort {
+        /// Sectors the bitmap covers.
+        covered: u32,
+        /// Sectors the disk has.
+        disk: u32,
+    },
+    /// OS-9: `DD.FMT` has bits set that mean nothing (the top five).
+    UnknownFormatBits(u8),
     /// The image file holds fewer sectors than the disk it describes. The
     /// DriveWire and Becker tools store only the sectors in use.
     ImageShorter {
@@ -129,6 +164,28 @@ impl fmt::Display for Oddity {
                 f,
                 "the FAT has bytes past its granules that are not 0 or $FF"
             ),
+            Oddity::LinkCountsNotKept { files } => write!(
+                f,
+                "{files} file{} ha{} a link count of 0, so deleting {} under OS-9 leaves the space allocated",
+                if *files == 1 { "" } else { "s" },
+                if *files == 1 { "s" } else { "ve" },
+                if *files == 1 { "it" } else { "one" },
+            ),
+            Oddity::InvalidFileDates { files } => write!(
+                f,
+                "{files} file descriptor{} ha{} a date that isn't one",
+                if *files == 1 { "" } else { "s" },
+                if *files == 1 { "s" } else { "ve" },
+            ),
+            Oddity::InvalidDiskDate => write!(f, "the date the disk was made isn't a date"),
+            Oddity::TrackSizeDiffers { tks, spt } => {
+                write!(f, "DD.TKS says {tks} sectors a track, DD.SPT says {spt}")
+            }
+            Oddity::BitmapShort { covered, disk } => write!(
+                f,
+                "the allocation bitmap covers {covered} of the disk's {disk} sectors"
+            ),
+            Oddity::UnknownFormatBits(b) => write!(f, "DD.FMT has unknown bits set (${b:02X})"),
             Oddity::ImageShorter { held, disk } => {
                 write!(f, "the image holds {held} sectors of the disk's {disk}")
             }
@@ -243,8 +300,11 @@ pub enum Problem {
         oddity: Oddity,
     },
     /// OS-9: a file descriptor's count of the directory entries that name it
-    /// is not the number there are. (A count of 0 means a tool that doesn't
-    /// keep one, and isn't reported.)
+    /// is not the number there are. Too low is [`Severity::Damage`] (deleting
+    /// one name frees the file while another still leads to it); too high only
+    /// leaves the space allocated when a name is deleted, an
+    /// [`Severity::Irregularity`]. (A count of 0 means a tool that doesn't keep
+    /// one: see [`Oddity::LinkCountsNotKept`].)
     LinkCount {
         /// The file's path.
         path: Vec<u8>,
@@ -274,6 +334,12 @@ impl Problem {
             Problem::Odd { .. } | Problem::Unowned { .. } | Problem::SectorsUnowned { .. } => {
                 Severity::Irregularity
             }
+            // A count that is too high only leaves a file's space allocated
+            // when one name is deleted; one that is too low frees the file
+            // while another name still leads to it, which loses data.
+            Problem::LinkCount {
+                recorded, counted, ..
+            } if recorded > counted => Severity::Irregularity,
             _ => Severity::Damage,
         }
     }
@@ -633,6 +699,7 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
         path: Vec<u8>,
         dir: bool,
         links: u32,
+        dated: bool,
     }
     let fs = Os9::open(image)?;
     let l = fs.lsn0.clone();
@@ -698,6 +765,7 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
             path: path.clone(),
             dir: fd.is_dir(),
             links: u32::from(fd.links),
+            dated: fd.modified_time().is_some() && fd.created_time().is_some(),
         });
         visited.insert(lsn, id);
         let damaged = |why: String| Problem::Damaged {
@@ -774,18 +842,61 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
     }
 
     // Link counts (0 means none is kept; the root's is 1 or 2).
+    let mut not_kept = 0;
     for (&lsn, &id) in &visited {
         let n = &nodes[id];
         let counted = refs.get(&lsn).copied().unwrap_or(0);
-        let ok =
-            n.links == 0 || n.links == counted || (lsn == l.dir && (n.links == 1 || n.links == 2));
-        if !ok {
+        if n.links == 0 {
+            not_kept += 1;
+        } else if !(n.links == counted || (lsn == l.dir && (n.links == 1 || n.links == 2))) {
             problems.push(Problem::LinkCount {
                 path: n.path.clone(),
                 recorded: n.links,
                 counted,
             });
         }
+    }
+    // Departures OS-9 copes with (each tried on the real thing).
+    let mut odd = |oddity| {
+        problems.push(Problem::Odd {
+            path: Vec::new(),
+            oddity,
+        })
+    };
+    if not_kept > 0 {
+        odd(Oddity::LinkCountsNotKept { files: not_kept });
+    }
+    let undated = nodes.iter().filter(|n| !n.dated).count() as u32;
+    if undated > 0 {
+        odd(Oddity::InvalidFileDates { files: undated });
+    }
+    if Timestamp::new(
+        1900 + u16::from(l.created[0]),
+        l.created[1],
+        l.created[2],
+        l.created[3],
+        l.created[4],
+        0,
+    )
+    .is_err()
+    {
+        odd(Oddity::InvalidDiskDate);
+    }
+    if l.tks != l.spt {
+        odd(Oddity::TrackSizeDiffers {
+            tks: l.tks,
+            spt: l.spt,
+        });
+    }
+    let covered_sectors = fs.mapped_clusters() * l.cluster;
+    if covered_sectors < l.total {
+        odd(Oddity::BitmapShort {
+            covered: covered_sectors,
+            disk: l.total,
+        });
+    }
+    if l.format & 0xF8 != 0 {
+        odd(Oddity::UnknownFormatBits(l.format & 0xF8));
     }
 
     // What every sector is, against the allocation bitmap.
@@ -1268,25 +1379,60 @@ mod tests {
             name: b"Games".to_vec()
         }));
 
-        // A link count of 5 is wrong; 0 means none is kept, and is fine.
+        // A link count of 5 on a file with one name is wrong, but only leaves
+        // the file's space allocated when its name is deleted (tried on real
+        // OS-9): an irregularity, not damage.
         let mut image = os9_disk();
         let hello = fd_of(&image, "hello");
         edit(&mut image, hello, |b| b[8] = 5);
-        let found = problems(image.clone());
+        let (default, strict) = both(image.clone());
+        assert!(default.is_empty(), "{default:?}");
+        let count = Problem::LinkCount {
+            path: b"hello".to_vec(),
+            recorded: 5,
+            counted: 1,
+        };
+        assert_eq!(strict, std::slice::from_ref(&count));
+        assert_eq!(count.severity(), Severity::Irregularity);
         assert_eq!(
-            found,
-            [Problem::LinkCount {
-                path: b"hello".to_vec(),
-                recorded: 5,
-                counted: 1
-            }]
-        );
-        assert_eq!(
-            found[0].to_string(),
+            count.to_string(),
             "hello says it has 5 links, but 1 directory entry names it"
         );
+        // 0 means the tool that wrote the disk keeps none (DriveWire, Becker):
+        // an irregularity too, reported once for all such files.
         edit(&mut image, hello, |b| b[8] = 0);
-        assert!(problems(image).is_empty());
+        let (default, strict) = both(image);
+        assert!(default.is_empty());
+        assert_eq!(
+            odd(&strict),
+            [(Vec::new(), Oddity::LinkCountsNotKept { files: 1 })]
+        );
+
+        // Too low is damage: a second name leads to a file whose count is 1,
+        // so deleting either name frees it while the other still points at it.
+        let mut image = os9_disk();
+        let hello = fd_of(&image, "hello");
+        let root_data = {
+            let fd = image.sector_at(2).unwrap();
+            u32::from_be_bytes([0, fd[16], fd[17], fd[18]])
+        };
+        edit(&mut image, 2, |b| {
+            b[9..13].copy_from_slice(&160u32.to_be_bytes())
+        }); // a fifth entry
+        edit(&mut image, root_data, |b| {
+            let at = 4 * 32;
+            b[at..at + 5].copy_from_slice(b"again");
+            b[at + 4] |= 0x80;
+            b[at + 29..at + 32].copy_from_slice(&hello.to_be_bytes()[1..]);
+        });
+        let (default, _) = both(image);
+        // (Reported under whichever name the walk met first.)
+        assert!(
+            matches!(default.as_slice(), [Problem::LinkCount { path, recorded: 1, counted: 2 }]
+                if path == b"hello" || path == b"again"),
+            "{default:?}"
+        );
+        assert_eq!(default[0].severity(), Severity::Damage);
     }
 
     // -- Unreadable sectors, and what they mean -----------------------------
