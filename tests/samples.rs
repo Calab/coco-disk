@@ -371,6 +371,9 @@ fn dump_os9_listings() {
 /// truncated Becker images only lack sectors nothing uses.
 #[test]
 fn samples_os9_read_everything() {
+    if samples().is_empty() {
+        return; // no sample disks here, as on CI
+    }
     use coco_disk::{FileSystem, Volume};
     fn walk(vol: &Volume, dir: &str, files: &mut usize, dirs: &mut usize, name: &str) {
         for e in vol.list(dir).unwrap() {
@@ -415,6 +418,9 @@ fn samples_os9_read_everything() {
 /// Run with `--nocapture` to see the findings.
 #[test]
 fn samples_os9_validate() {
+    if samples().is_empty() {
+        return; // no sample disks here, as on CI
+    }
     use coco_disk::{FileSystem, Problem, SectorUse, Volume};
     let (mut disks, mut with_lost_space) = (0, Vec::new());
     for (name, bytes) in samples() {
@@ -467,6 +473,9 @@ fn samples_os9_validate() {
 /// `--nocapture` to see what real disks have.
 #[test]
 fn samples_strict_validation() {
+    if samples().is_empty() {
+        return; // no sample disks here, as on CI
+    }
     use coco_disk::{Oddity, Problem, Severity, Volume};
     let mut counts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for (name, bytes) in samples() {
