@@ -43,8 +43,20 @@ pub enum Error {
     Damaged(String),
     /// No file of that name.
     NotFound(String),
+    /// A file of that name is already there.
+    AlreadyExists(String),
     /// The name breaks the file system's rules; the text says how.
     BadName(String),
+    /// Not enough free space for the file. RS-DOS gives space out in
+    /// granules of 9 sectors (2,304 bytes).
+    DiskFull {
+        /// Granules the change needs.
+        needed: u32,
+        /// Granules free.
+        free: u32,
+    },
+    /// The directory has no room for another entry (RS-DOS holds 72).
+    DirectoryFull,
     /// The image can't be changed that way (e.g. a VDK file can't hold
     /// more than 255 tracks); the text says why.
     NotRepresentable(String),
@@ -74,7 +86,12 @@ impl fmt::Display for Error {
             Error::UnknownFileSystem(why) => write!(f, "unknown file system ({why})"),
             Error::Damaged(why) => write!(f, "damaged: {why}"),
             Error::NotFound(name) => write!(f, "{name} not found"),
+            Error::AlreadyExists(name) => write!(f, "{name} already exists"),
             Error::BadName(why) => write!(f, "bad name: {why}"),
+            Error::DiskFull { needed, free } => {
+                write!(f, "disk full: {needed} granules needed, {free} free")
+            }
+            Error::DirectoryFull => write!(f, "the directory is full"),
             Error::NotRepresentable(why) => write!(f, "can't be stored that way: {why}"),
         }
     }

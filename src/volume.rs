@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::image::DiskImage;
+use crate::image::{Container, DiskImage};
 use crate::names;
 use crate::rsdos::{self, GRANULE_BYTES, RsDos};
 
@@ -12,7 +12,7 @@ use crate::rsdos::{self, GRANULE_BYTES, RsDos};
 ///
 /// | | |
 /// |---|---|
-/// | [`RsDos`](FileSystem::RsDos) | Disk BASIC: read now, write soon |
+/// | [`RsDos`](FileSystem::RsDos) | Disk BASIC |
 /// | [`Os9`](FileSystem::Os9), [`DragonDos`](FileSystem::DragonDos) | Recognised, but sectors only so far |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -80,6 +80,36 @@ impl FileSystem {
             FileSystem::Os9 => "OS-9",
             FileSystem::DragonDos => "DragonDOS",
             FileSystem::Raw => "raw",
+        }
+    }
+}
+
+/// A kind of blank disk [`Volume::format`] can make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Layout {
+    /// RS-DOS on 35 tracks of 18 sectors, one side: 161,280 bytes, 68
+    /// granules. What Disk BASIC's DSKINI makes.
+    RsDos35,
+    /// RS-DOS on 40 tracks, one side: 184,320 bytes, 78 granules. The real
+    /// Disk BASIC 1.1 only ever uses 68 granules, whatever the drive, so
+    /// this follows the Toolshed tools (and the patched DOSes that use all
+    /// 40 tracks) rather than a real ROM: files are given granules with the
+    /// same search as on 35 tracks, over the larger disk.
+    RsDos40,
+}
+
+impl Layout {
+    /// The file system a disk of this layout holds.
+    pub fn file_system(self) -> FileSystem {
+        FileSystem::RsDos
+    }
+
+    /// Tracks on the disk.
+    pub fn tracks(self) -> u32 {
+        match self {
+            Layout::RsDos35 => 35,
+            Layout::RsDos40 => 40,
         }
     }
 }
@@ -197,6 +227,7 @@ pub struct Volume {
     /// Granules on an RS-DOS disk.
     granules: u32,
     uppercase: bool,
+    overwrite: bool,
 }
 
 impl Volume {
@@ -231,6 +262,7 @@ impl Volume {
             fs,
             granules,
             uppercase: false,
+            overwrite: false,
         })
     }
 
@@ -242,7 +274,31 @@ impl Volume {
             fs: FileSystem::Raw,
             granules: 0,
             uppercase: false,
+            overwrite: false,
         }
+    }
+
+    /// A blank, formatted disk, as Disk BASIC's DSKINI makes one: every
+    /// byte `$FF`, so the FAT shows every granule free and the directory
+    /// is empty. (Toolshed's `decb dskini` writes some zeros that the real
+    /// thing doesn't.)
+    ///
+    /// ```
+    /// use coco_disk::{Container, Layout, Volume};
+    ///
+    /// let vol = Volume::format(Layout::RsDos35, Container::Raw)?;
+    /// assert_eq!(vol.free_granules()?, 68);
+    /// assert_eq!(vol.free_bytes()?, 156_672);
+    /// assert!(vol.list("")?.is_empty());
+    /// assert_eq!(vol.image().to_bytes().len(), 161_280);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn format(layout: Layout, container: Container) -> Result<Self> {
+        let mut image = DiskImage::new(container, layout.tracks(), 1, 18, 256)?;
+        rsdos::format(&mut image);
+        let vol = Self::open(image)?;
+        debug_assert_eq!(vol.file_system(), layout.file_system());
+        Ok(vol)
     }
 
     /// What this disk's file system can do (see [`Features`]).
@@ -297,9 +353,11 @@ impl Volume {
         }
     }
 
-    /// Granules free on the disk (each 9 sectors).
+    /// Granules free on the disk (each 9 sectors). Counts only those the
+    /// image file holds: some end part way through a disk.
     pub fn free_granules(&self) -> Result<u32> {
-        Ok(self.rsdos()?.free_granules())
+        let fs = self.rsdos()?;
+        Ok(fs.free_granules(rsdos::available_granules(&self.image, self.granules)))
     }
 
     /// Sectors free: nine for each free granule.
@@ -365,6 +423,144 @@ impl Volume {
         let end = range.end.min(data.len());
         let start = range.start.min(end);
         Ok(data[start..end].to_vec())
+    }
+
+    // -- Changing files --------------------------------------------------
+
+    /// The granules files can be written to, if they can: one side, and no
+    /// more than 40 tracks, with only those the image file holds counted.
+    /// (Double-sided and 80-track RS-DOS disks can be read but not yet
+    /// changed.)
+    fn writable(&self) -> Result<(u32, u32)> {
+        self.rsdos()?;
+        if self.image.sides() != 1 || self.granules > rsdos::MAX_WRITABLE_GRANULES {
+            return Err(Error::Unsupported(
+                "changing double-sided or 80-track RS-DOS disks (they can be read)".into(),
+            ));
+        }
+        Ok((
+            self.granules,
+            rsdos::available_granules(&self.image, self.granules),
+        ))
+    }
+
+    /// Say whether [`Volume::write`] may replace a file that is already
+    /// there (off to begin with).
+    pub fn set_overwrite(&mut self, on: bool) {
+        self.overwrite = on;
+    }
+
+    /// Whether files are replaced: see [`Volume::set_overwrite`].
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    /// Check a name that would be given to a new file: `NAME.EXT`, a name
+    /// of up to 8 printable characters and an extension of up to 3. Lower
+    /// case is fine (it shows in inverse video on the real machine).
+    /// `:`, `/`, `\`, `*`, `?` and `"` aren't allowed, nor a space at the
+    /// start or end of the name or extension.
+    pub fn check_name(&self, name: impl AsRef<[u8]>) -> Result<()> {
+        names::split_new(&self.path(name.as_ref())).map(|_| ())
+    }
+
+    /// Write a file. `file_type` and `ascii` are what the directory
+    /// records: a BASIC program is `(FileType::Basic, false)`, or
+    /// `(FileType::Basic, true)` if saved as text; data files are
+    /// `(FileType::Data, true)` for ASCII data, machine code
+    /// `(FileType::MachineCode, false)`.
+    ///
+    /// If a file of that name is already there this fails with
+    /// [`Error::AlreadyExists`], unless [`Volume::set_overwrite`] is on;
+    /// then it's replaced (its granules freed first, so a file that only
+    /// fits once the old one is gone still fits), as SAVE does.
+    ///
+    /// Space is chosen as Disk BASIC chooses it: granules spread out from
+    /// the directory track. Like the real thing, a file always ends in a
+    /// sector holding fewer than 256 bytes of it, so one of an exact
+    /// multiple of 256 bytes takes a sector more, and an empty file takes
+    /// a granule. The unused rest of a file's last sector keeps whatever
+    /// it held (all `$FF` on a new disk).
+    ///
+    /// ```
+    /// use coco_disk::{Container, Error, FileType, Layout, Volume};
+    ///
+    /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
+    /// vol.write("NOTES.TXT", FileType::Text, true, b"first")?;
+    /// // A second write of the same name is refused, until allowed:
+    /// let again = vol.write("NOTES.TXT", FileType::Text, true, b"second");
+    /// assert!(matches!(again, Err(Error::AlreadyExists(_))));
+    /// vol.set_overwrite(true);
+    /// vol.write("NOTES.TXT", FileType::Text, true, b"second")?;
+    /// assert_eq!(vol.read("NOTES.TXT")?, b"second");
+    /// assert_eq!(vol.free_granules()?, 67);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn write(
+        &mut self,
+        path: impl AsRef<[u8]>,
+        file_type: FileType,
+        ascii: bool,
+        data: &[u8],
+    ) -> Result<()> {
+        let (granules, usable) = self.writable()?;
+        let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
+        let file = rsdos::NewFile {
+            name,
+            ext,
+            file_type: file_type.to_byte(),
+            ascii: if ascii { 0xFF } else { 0x00 },
+            data,
+        };
+        rsdos::plan_write(&self.image, granules, usable, &file, self.overwrite)?
+            .apply(&mut self.image)
+    }
+
+    /// Would [`Volume::write`] of `len` bytes to `path` fit? `Ok(false)`
+    /// when the disk or directory is too full; other problems (a bad
+    /// name, a file in the way, ...) are errors, as `write` would give
+    /// them.
+    pub fn fits(&self, path: impl AsRef<[u8]>, len: usize) -> Result<bool> {
+        let (granules, usable) = self.writable()?;
+        let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
+        let file = rsdos::NewFile {
+            name,
+            ext,
+            file_type: 0,
+            ascii: 0,
+            data: &vec![0; len],
+        };
+        match rsdos::plan_write(&self.image, granules, usable, &file, self.overwrite) {
+            Ok(_) => Ok(true),
+            Err(Error::DiskFull { .. } | Error::DirectoryFull) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete a file, as KILL does: its entry is marked unused and its
+    /// granules freed. The data stays on the disk until something else
+    /// is written over it.
+    ///
+    /// One difference from KILL: a granule that another file's chain also
+    /// uses is *not* freed. That only happens on a damaged disk (see
+    /// [`DirEntry::damaged`]), where the real KILL would free it and leave
+    /// the other file pointing at free space. Here the granule stays in use
+    /// (which `validate` will report once the file that claims it
+    /// is deleted too), so nothing is lost but a little space.
+    pub fn delete(&mut self, path: impl AsRef<[u8]>) -> Result<()> {
+        let (granules, _) = self.writable()?;
+        let (name, ext) = names::split(&self.path(path.as_ref()))?;
+        rsdos::plan_delete(&self.image, granules, &name, &ext)?.apply(&mut self.image)
+    }
+
+    /// Give a file the name `new_name`. Fails with
+    /// [`Error::AlreadyExists`] if another file has that name.
+    pub fn rename(&mut self, path: impl AsRef<[u8]>, new_name: impl AsRef<[u8]>) -> Result<()> {
+        let (granules, _) = self.writable()?;
+        let old = names::split(&self.path(path.as_ref()))?;
+        let new = names::split_new(&self.path(new_name.as_ref()))?;
+        rsdos::plan_rename(&self.image, granules, (&old.0, &old.1), (&new.0, &new.1))?
+            .apply(&mut self.image)
     }
 }
 
@@ -477,5 +673,126 @@ mod tests {
             assert_eq!(FileType::from_byte(byte).to_byte(), byte);
         }
         assert_eq!(FileType::from_byte(2), FileType::MachineCode);
+    }
+
+    #[test]
+    fn formatting_writing_and_reading_back() {
+        for (layout, container, bytes, granules) in [
+            (Layout::RsDos35, Container::Raw, 161_280, 68),
+            (Layout::RsDos40, Container::Raw, 184_320, 78),
+            (Layout::RsDos35, Container::Jvc, 161_280, 68),
+            (Layout::RsDos35, Container::Vdk, 12 + 161_280, 68),
+        ] {
+            let mut vol = Volume::format(layout, container).unwrap();
+            assert_eq!(vol.image().to_bytes().len(), bytes);
+            assert_eq!(vol.free_granules().unwrap(), granules);
+            vol.write("A.BAS", FileType::Basic, false, b"abc").unwrap();
+            vol.write("B.DAT", FileType::Data, true, &[7; 3000])
+                .unwrap();
+            // Saved and opened again, it's the same RS-DOS disk.
+            let again =
+                Volume::open(DiskImage::from_bytes(&vol.image().to_bytes()).unwrap()).unwrap();
+            assert_eq!(again.file_system(), FileSystem::RsDos);
+            assert_eq!(again.free_granules().unwrap(), granules - 3);
+            assert_eq!(again.read("A.BAS").unwrap(), b"abc");
+            assert_eq!(again.read("B.DAT").unwrap(), vec![7; 3000]);
+            let list = again.list("").unwrap();
+            assert_eq!((list[0].file_type, list[0].ascii), (FileType::Basic, false));
+            assert_eq!((list[1].file_type, list[1].ascii), (FileType::Data, true));
+        }
+    }
+
+    #[test]
+    fn names_are_checked_when_writing() {
+        let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
+        for bad in ["", "TOOLONGNAME.BAS", "A:B", "X.LONG", "A/B"] {
+            assert!(
+                matches!(
+                    vol.write(bad, FileType::Data, true, b""),
+                    Err(Error::BadName(_))
+                ),
+                "{bad}"
+            );
+            assert!(vol.check_name(bad).is_err());
+        }
+        assert!(vol.check_name("good.txt").is_ok());
+        // Lower case is a different name, unless asked.
+        vol.write("mixed.dat", FileType::Data, true, b"1").unwrap();
+        vol.write("MIXED.DAT", FileType::Data, true, b"2").unwrap();
+        assert_eq!(vol.list("").unwrap().len(), 2);
+        vol.set_auto_uppercase(true);
+        assert!(vol.write("mixed.dat", FileType::Data, true, b"3").is_err());
+        assert_eq!(vol.read("mixed.dat").unwrap(), b"2");
+        // Nothing was written by the refused calls.
+        assert_eq!(vol.free_granules().unwrap(), 66);
+    }
+
+    #[test]
+    fn fits_delete_and_rename() {
+        let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
+        assert!(vol.fits("A.DAT", 68 * 2304 - 1).unwrap());
+        assert!(!vol.fits("A.DAT", 68 * 2304).unwrap());
+        assert!(vol.fits("BAD:NAME", 1).is_err());
+        vol.write("A.DAT", FileType::Data, true, b"aaa").unwrap();
+        vol.write("B.DAT", FileType::Data, true, b"bbb").unwrap();
+        assert!(matches!(
+            vol.rename("A.DAT", "B.DAT"),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            vol.rename("NONE.DAT", "C.DAT"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            vol.rename("A.DAT", "BAD:"),
+            Err(Error::BadName(_))
+        ));
+        vol.rename("A.DAT", "C.TXT").unwrap();
+        assert!(!vol.exists("A.DAT"));
+        assert_eq!(vol.read("C.TXT").unwrap(), b"aaa");
+        let free = vol.free_granules().unwrap();
+        vol.delete("C.TXT").unwrap();
+        assert_eq!(vol.free_granules().unwrap(), free + 1);
+        assert!(matches!(vol.delete("C.TXT"), Err(Error::NotFound(_))));
+        // Fits once a big file's own space is counted as free.
+        vol.write("BIG.DAT", FileType::Data, true, &vec![0; 60 * 2304])
+            .unwrap();
+        assert!(!vol.fits("OTHER.DAT", 30 * 2304).unwrap());
+        vol.set_overwrite(true);
+        assert!(vol.fits("BIG.DAT", 66 * 2304).unwrap());
+    }
+
+    #[test]
+    fn double_sided_and_other_disks_are_read_only() {
+        // An RS-DOS disk on a double-sided image can be read, not changed.
+        let mut image = DiskImage::new(Container::Jvc, 40, 2, 18, 256).unwrap();
+        image.fill(0xFF);
+        let mut vol = Volume::open(image).unwrap();
+        assert_eq!(vol.file_system(), FileSystem::RsDos);
+        assert!(vol.list("").unwrap().is_empty());
+        assert!(matches!(
+            vol.write("B.TXT", FileType::Text, true, b"x"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(vol.delete("A.TXT"), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            vol.rename("A.TXT", "B.TXT"),
+            Err(Error::Unsupported(_))
+        ));
+        // So is one of 80 tracks.
+        let mut image = DiskImage::new(Container::Raw, 80, 1, 18, 256).unwrap();
+        image.fill(0xFF);
+        let mut vol = Volume::open(image).unwrap();
+        assert_eq!(vol.file_system(), FileSystem::RsDos);
+        assert!(matches!(
+            vol.write("B.TXT", FileType::Text, true, b"x"),
+            Err(Error::Unsupported(_))
+        ));
+        // A disk of no file system: no file calls at all.
+        let mut raw = Volume::open_raw(DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap());
+        assert!(matches!(
+            raw.write("A.TXT", FileType::Text, true, b"x"),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

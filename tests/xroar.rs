@@ -1,0 +1,229 @@
+//! Check the RS-DOS writer against the real Disk BASIC 1.1 ROM, run in
+//! XRoar. Each scenario is a list of changes (write, kill, rename) made
+//! to a freshly formatted disk twice: once by this crate, once by typing
+//! the BASIC commands into XRoar. The two images must be identical.
+//!
+//! Needs XRoar and its `disk11.rom`, `bas13.rom`/`extbas11.rom` ROMs, and
+//! `private/tools/xr.sh` (not published). Skipped when anything is
+//! missing, and ignored unless asked for:
+//!
+//! ```text
+//! cargo test --test xroar -- --ignored --nocapture
+//! ```
+
+use coco_disk::{Container, DiskImage, FileType, Layout, Volume};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+enum Op {
+    Write(String, usize),
+    /// Write a file that is already there.
+    Overwrite(String, usize),
+    Kill(String),
+    Rename(String, String),
+}
+
+/// What a written file holds: 16-byte lines of this, and a shorter last one.
+const LINE: &str = "0123456789ABCDEF";
+
+fn content(size: usize) -> Vec<u8> {
+    LINE.bytes().cycle().take(size).collect()
+}
+
+/// The BASIC that does an op on the real machine.
+fn basic(op: &Op) -> String {
+    match op {
+        Op::Write(name, size) | Op::Overwrite(name, size) => {
+            let mut line = format!("OPEN \"O\",#1,\"{name}\":");
+            // (A FOR loop to 0 still runs once in BASIC.)
+            if size / 16 > 0 {
+                line += &format!("FOR I=1 TO {}:PRINT#1,\"{LINE}\";:NEXT:", size / 16);
+            }
+            if size % 16 > 0 {
+                line += &format!("PRINT#1,\"{}\";:", &LINE[..size % 16]);
+            }
+            line + "CLOSE\r"
+        }
+        Op::Kill(name) => format!("KILL \"{name}\"\r"),
+        Op::Rename(a, b) => format!("RENAME \"{a}\" TO \"{b}\"\r"),
+    }
+}
+
+/// The same op done by this crate.
+fn apply(vol: &mut Volume, op: &Op) {
+    match op {
+        Op::Write(name, size) => vol
+            .write(name, FileType::Data, true, &content(*size))
+            .unwrap(),
+        Op::Overwrite(name, size) => {
+            vol.set_overwrite(true);
+            vol.write(name, FileType::Data, true, &content(*size))
+                .unwrap();
+            vol.set_overwrite(false);
+        }
+        Op::Kill(name) => vol.delete(name).unwrap(),
+        Op::Rename(a, b) => vol.rename(a, b).unwrap(),
+    }
+}
+
+/// A small deterministic random number generator (no dependencies).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+fn scenario(seed: u64) -> Vec<Op> {
+    let mut rng = Rng(seed);
+    let mut files: Vec<String> = Vec::new();
+    let mut ops = Vec::new();
+    let mut counter = 0;
+    for _ in 0..(6 + rng.next(6)) {
+        let pick = rng.next(12);
+        if pick >= 10 && !files.is_empty() {
+            let name = files[rng.next(files.len() as u64) as usize].clone();
+            ops.push(Op::Overwrite(name, rng.next(7000) as usize));
+        } else if pick < 6 || files.is_empty() {
+            counter += 1;
+            let name = format!("F{counter}.DAT");
+            // Sizes around the interesting boundaries as well as random ones.
+            let size = match rng.next(6) {
+                0 => 0,
+                1 => 256 * (1 + rng.next(20)) as usize,
+                2 => 2304 * (1 + rng.next(3)) as usize,
+                3 => 2304 * (1 + rng.next(3)) as usize + 1 + rng.next(300) as usize,
+                _ => rng.next(7000) as usize,
+            };
+            files.push(name.clone());
+            ops.push(Op::Write(name, size));
+        } else if pick < 8 {
+            let name = files.remove(rng.next(files.len() as u64) as usize);
+            ops.push(Op::Kill(name));
+        } else {
+            let at = rng.next(files.len() as u64) as usize;
+            counter += 1;
+            let new = format!("R{counter}.DAT");
+            ops.push(Op::Rename(files[at].clone(), new.clone()));
+            files[at] = new;
+        }
+    }
+    ops
+}
+
+/// The unused end of each file's last sector, and the bytes of the files' data.
+///
+/// (The first are the bytes of an image that are the unused end of a file's last sector. The
+/// real ROM fills them from its I/O buffer (the sector before's bytes, or
+/// whatever RAM held); this crate leaves what the sector held. Neither
+/// matters to the file, so the comparison ignores them. Read from the raw
+/// bytes (the FAT, the directory), not through the library.)
+fn file_regions(image: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    let sector = |track: usize, s: usize| (track * 18 + s - 1) * 256;
+    let fat = &image[sector(17, 2)..sector(17, 2) + 256];
+    let mut ignore = vec![false; image.len()];
+    let mut data = vec![false; image.len()];
+    for d in 0..72 {
+        let at = sector(17, 3) + d * 32;
+        let e = &image[at..at + 32];
+        if e[0] == 0xFF {
+            break;
+        }
+        if e[0] == 0 {
+            continue;
+        }
+        let mut chain = vec![e[13] as usize];
+        while fat[chain[chain.len() - 1]] < 0xC0 {
+            chain.push(fat[chain[chain.len() - 1]] as usize);
+        }
+        let last_sectors = (fat[chain[chain.len() - 1]] & 0x3F) as usize;
+        let last_bytes = u16::from_be_bytes([e[14], e[15]]) as usize;
+        let size = (chain.len() - 1) * 2304 + last_sectors.saturating_sub(1) * 256 + last_bytes;
+        // The sector holding the file's end, from just after its last byte.
+        let n = size / 256;
+        let g = chain[n / 9];
+        let track = g / 2 + usize::from(g >= 34);
+        let first = (g % 2) * 9 + 1;
+        let from = sector(track, first + n % 9) + size % 256;
+        let to = sector(track, first + n % 9) + 256;
+        ignore[from..to].fill(true);
+        // Every byte of the file's own data, whatever sector it is in.
+        for k in 0..size {
+            let g = chain[k / 2304];
+            let track = g / 2 + usize::from(g >= 34);
+            let first = (g % 2) * 9 + 1;
+            data[sector(track, first + (k % 2304) / 256) + k % 256] = true;
+        }
+    }
+    (ignore, data)
+}
+
+fn tools() -> Option<(PathBuf, PathBuf)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("private/tools/xr.sh");
+    let rom = Path::new(&std::env::var("HOME").ok()?).join(".xroar/roms/disk11.rom");
+    (script.exists() && rom.exists()).then_some((script, root.join("private/tmp/xroar-test")))
+}
+
+#[test]
+#[ignore = "needs XRoar and the Disk BASIC ROM"]
+fn writer_matches_real_disk_basic() {
+    let Some((script, work)) = tools() else {
+        println!("XRoar or its ROMs not found: skipped");
+        return;
+    };
+    std::fs::create_dir_all(&work).unwrap();
+    let mut failures = 0;
+    for seed in 1..=16 {
+        let ops = scenario(seed);
+        let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
+        let blank = vol.image().to_bytes();
+        // The unused tails of every file written, even if killed since; but
+        // not bytes a later file has used for its data.
+        let mut ignore = vec![false; blank.len()];
+        for op in &ops {
+            apply(&mut vol, op);
+            let (tails, data) = file_regions(&vol.image().to_bytes());
+            for i in 0..ignore.len() {
+                ignore[i] = (ignore[i] || tails[i]) && !data[i];
+            }
+        }
+        let ours = vol.image().to_bytes();
+
+        let path = work.join(format!("scenario{seed}.dsk"));
+        std::fs::write(&path, &blank).unwrap();
+        let typed: String = ops.iter().map(basic).collect();
+        let status = Command::new(&script)
+            .arg(&path)
+            .arg(&typed)
+            .arg("900")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let theirs = std::fs::read(&path).unwrap();
+        assert_eq!(theirs.len(), ours.len());
+        let differing: Vec<usize> = (0..ours.len())
+            .filter(|&i| ours[i] != theirs[i] && !ignore[i])
+            .map(|i| i / 256)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if differing.is_empty() {
+            println!("scenario {seed}: identical ({} ops)", ops.len());
+        } else {
+            failures += 1;
+            println!("scenario {seed}: DIFFERENT in sectors {differing:?}");
+            println!("  ops: {ops:?}");
+            std::fs::write(work.join(format!("scenario{seed}.ours")), &ours).unwrap();
+        }
+        // The disk should read back through the library too.
+        let again = Volume::open(DiskImage::from_bytes(&theirs).unwrap()).unwrap();
+        assert!(again.list("").is_ok());
+    }
+    assert_eq!(failures, 0, "{failures} scenarios differ from the real ROM");
+}

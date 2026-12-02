@@ -39,6 +39,41 @@ pub(crate) fn split(path: &[u8]) -> Result<([u8; 8], [u8; 3])> {
     Ok((n, e))
 }
 
+/// [`split`], plus the checks a name must pass to be given to a new file
+/// or as a file's new name: printable ASCII (lower case too), none of the
+/// characters Disk BASIC uses in file specifications (`:` before a drive
+/// number, `/`, `\\`, `*`, `?` and `"`), and no space at the start or end
+/// of the name or the extension (they would be lost: names are padded with
+/// spaces).
+pub(crate) fn split_new(path: &[u8]) -> Result<([u8; 8], [u8; 3])> {
+    let shown = || String::from_utf8_lossy(path).into_owned();
+    if let Some(&bad) = path
+        .iter()
+        .find(|&&b| !(0x20..0x7F).contains(&b) || b":/\\*?\"".contains(&b))
+    {
+        let what = if (0x20..0x7F).contains(&bad) {
+            format!("{:?}", bad as char)
+        } else {
+            format!("${bad:02X}")
+        };
+        return Err(Error::BadName(format!(
+            "{:?} has a character ({what}) that can't be in a file name",
+            shown()
+        )));
+    }
+    let (name, ext) = split(path)?;
+    let spaced = |part: &[u8]| part.first() == Some(&b' ') || part.last() == Some(&b' ');
+    let dot = path.iter().position(|&b| b == b'.').unwrap_or(path.len());
+    let (raw_name, raw_ext) = (&path[..dot], path.get(dot + 1..).unwrap_or(&[]));
+    if spaced(raw_name) || spaced(raw_ext) {
+        return Err(Error::BadName(format!(
+            "{:?} has a space at the start or end of its name or extension",
+            shown()
+        )));
+    }
+    Ok((name, ext))
+}
+
 /// The name as given back to the caller: `NAME.EXT`, with the padding
 /// removed, and no dot when the extension is blank.
 pub(crate) fn join(name: &[u8; 8], ext: &[u8; 3]) -> Vec<u8> {
@@ -97,6 +132,33 @@ mod tests {
             assert!(matches!(split(bad), Err(Error::BadName(_))), "{bad:?}");
         }
         assert!(split(b"EIGHTCHR.XYZ").is_ok());
+    }
+
+    #[test]
+    fn new_names() {
+        assert!(split_new(b"HELLO.BAS").is_ok());
+        assert!(split_new(b"lower.txt").is_ok());
+        assert!(split_new(b"A B.C D").is_ok());
+        assert!(split_new(b"A-B_C.1").is_ok());
+        for bad in [
+            &b"A:B"[..],
+            b"A/B",
+            b"A*",
+            b"WHAT?",
+            b"A\"B",
+            b" A",
+            b"A .TXT",
+            b"A. X",
+            b"A\x01",
+            b"CAF\xC9",
+            b"TOO LONGNAME",
+        ] {
+            assert!(
+                matches!(split_new(bad), Err(Error::BadName(_))),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]

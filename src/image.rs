@@ -323,6 +323,11 @@ impl DiskImage {
         Ok(())
     }
 
+    /// Set every byte of every sector to `byte`.
+    pub(crate) fn fill(&mut self, byte: u8) {
+        self.data.fill(byte);
+    }
+
     /// The index of a sector from where it is on the disk.
     fn index_of(&self, cylinder: u32, side: u32, sector: u32) -> Result<u32> {
         let not_found = || Error::SectorNotFound {

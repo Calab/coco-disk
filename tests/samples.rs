@@ -100,3 +100,74 @@ fn samples_open_as_volumes() {
         }
     }
 }
+
+/// On a copy of every RS-DOS sample: write a file, check every other file
+/// is untouched and the disk reopens, then delete it and check the disk
+/// is back as it was.
+#[test]
+fn samples_accept_changes() {
+    use coco_disk::{Error, FileSystem, FileType, Volume};
+    let mut changed = 0;
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let mut vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::RsDos {
+            continue;
+        }
+        let list = vol.list("").unwrap();
+        // Contents of every undamaged file with a unique name. (A damaged
+        // file can have a granule marked free, which a new file may take,
+        // as it would on the real machine.)
+        let snapshot = |vol: &Volume| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let list = vol.list("").unwrap();
+            list.iter()
+                .filter(|e| !e.damaged && list.iter().filter(|o| o.name == e.name).count() == 1)
+                .map(|e| (e.name.clone(), vol.read(&e.name).unwrap()))
+                .collect()
+        };
+        let before = snapshot(&vol);
+        let free = vol.free_granules().unwrap();
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        match vol.write("ZZTEST.DAT", FileType::Data, false, &data) {
+            Ok(()) => {}
+            Err(Error::Unsupported(_) | Error::DiskFull { .. } | Error::DirectoryFull) => {
+                println!("{name}: not changed");
+                continue;
+            }
+            Err(Error::SectorNotFound { .. }) => {
+                println!("{name}: not changed (its image is cut short)");
+                continue;
+            }
+            Err(e) => panic!("{name}: {e}"),
+        }
+        changed += 1;
+        assert!(vol.read("ZZTEST.DAT").unwrap() == data, "{name}");
+        assert_eq!(vol.free_granules().unwrap(), free - 3, "{name}");
+        assert_eq!(vol.list("").unwrap().len(), list.len() + 1, "{name}");
+        for (file, contents) in &before {
+            assert!(&vol.read(file).unwrap() == contents, "{name}");
+        }
+        // Saved and opened again, it is the same disk.
+        let again = Volume::open(DiskImage::from_bytes(&vol.image().to_bytes()).unwrap()).unwrap();
+        assert_eq!(again.file_system(), FileSystem::RsDos, "{name}");
+        assert!(again.read("ZZTEST.DAT").unwrap() == data, "{name}");
+
+        vol.delete("ZZTEST.DAT").unwrap();
+        // On a disk with a damaged file, the new file can share granules
+        // with it, and those are left alone when the new file goes (so
+        // nothing a file might still use is freed).
+        if !list.iter().any(|e| e.damaged) {
+            assert_eq!(vol.free_granules().unwrap(), free, "{name}");
+        }
+        // (A damaged file the new file took a granule from may now look
+        // fine, so check the files that were fine before.)
+        for (file, contents) in &before {
+            assert!(&vol.read(file).unwrap() == contents, "{name}");
+        }
+        assert!(!vol.exists("ZZTEST.DAT"));
+        println!("{name}: changed and put back");
+    }
+    println!("{changed} disks changed");
+}

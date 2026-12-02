@@ -104,3 +104,50 @@
 //! reported as damaged, not refused). A disk with no files is taken to be
 //! RS-DOS if its FAT has every granule free. OS-9 and DragonDOS are
 //! tested for first.
+//!
+//! ## What Disk BASIC does when it writes
+//! Found by running the real Disk BASIC 1.1 ROM in XRoar on many disks and
+//! comparing the images byte for byte with this crate's.
+//!
+//! * **DSKINI** fills every byte of the disk with `$FF`: the FAT sector
+//!   (all of it), the directory, everything. That is a new, empty disk.
+//!   (Toolshed's `decb dskini` writes zeros in sector 1 and the end of
+//!   the FAT, which the ROM doesn't.) The first time the FAT is written
+//!   back, bytes from the 68th on become zeros.
+//! * **Which granule a file gets.** Number the track pairs from 0, so that
+//!   granules 2*p* and 2*p*+1 are pair *p* (the directory track is not
+//!   counted: pair 16 is track 16, pair 17 is track 18). The search for a
+//!   free granule goes through the pairs in the order *p*, *p*+1, *p*−1,
+//!   *p*+2, *p*−2, … (lower granule first in a pair), out to both ends of the
+//!   disk. A new file starts the search at pair 16, so the first files on
+//!   an empty disk get granules 32, 33, 34, 35, then 30, 31, 36, 37 … Each
+//!   further granule of a file starts the search again at the pair of the
+//!   one before. (Toolshed's search starts at granule 34 and goes down
+//!   first, and so differs.) Tested against the real ROM on 76 random
+//!   free maps, including nearly full disks and the ends of the disk.
+//! * **A file always ends in a partly filled sector.** It takes
+//!   `size / 256 + 1` sectors; the last holds `size % 256` bytes of the file,
+//!   which can be none. So a file of exactly 256 bytes has two sectors (FAT
+//!   byte `$C2`, 0 bytes in the last), one of exactly 2,304 bytes has two
+//!   granules, and an empty file has one granule with `$C1` and 0 bytes.
+//!   The directory never holds 256 for the bytes in the last sector. (Other
+//!   tools write 256; either reads back the same.)
+//! * **The directory entry** goes in the first slot whose first byte is `$00`
+//!   (killed) or `$FF` (unused). Its 16 spare bytes are zeros.
+//! * **Replacing a file** (OPEN for output or SAVE to a name that exists)
+//!   keeps the file's directory slot, frees its granules first, and
+//!   allocates new ones with the search above, so the first granule can
+//!   change. It does not kill the entry and make a new one.
+//! * **KILL** sets the entry's first byte to `$00` and sets the file's
+//!   granules to `$FF` in the FAT, nothing else.
+//! * **Where this crate differs from the ROM, on purpose.** Deleting a
+//!   file doesn't free a granule another file's chain uses (only a damaged
+//!   disk has any), so no other file loses its data; the real KILL frees
+//!   it. A 40-track disk is given 78 granules and the same search over
+//!   them; the real Disk BASIC 1.1 only uses 68 whatever the drive, so
+//!   that part follows Toolshed, not a real ROM. Disks of 80 tracks or two
+//!   sides can be read but not changed.
+//! * **What isn't reproduced:** the unused end of a file's last sector. The
+//!   ROM fills it from its I/O buffer (the sector before it, or whatever RAM
+//!   held), which isn't the same from one call to the next. This crate
+//!   leaves what the sector held.
