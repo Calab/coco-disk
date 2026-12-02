@@ -362,7 +362,7 @@ impl Volume {
     /// image file holds: some end part way through a disk.
     pub fn free_granules(&self) -> Result<u32> {
         let fs = self.rsdos()?;
-        Ok(fs.free_granules(rsdos::available_granules(&self.image, self.granules)))
+        Ok(fs.free_granules(&rsdos::usable_granules(&self.image, self.granules)))
     }
 
     /// Sectors free: nine for each free granule.
@@ -478,10 +478,10 @@ impl Volume {
     // -- Changing files --------------------------------------------------
 
     /// The granules files can be written to, if they can: one side, and no
-    /// more than 40 tracks, with only those the image file holds counted.
+    /// more than 40 tracks, with only the granules whose sectors the image holds counted.
     /// (Double-sided and 80-track RS-DOS disks can be read but not yet
     /// changed.)
-    fn writable(&self) -> Result<(u32, u32)> {
+    fn writable(&self) -> Result<(u32, rsdos::Usable)> {
         self.rsdos()?;
         if self.image.sides() != 1 || self.granules > rsdos::MAX_WRITABLE_GRANULES {
             return Err(Error::Unsupported(
@@ -490,7 +490,7 @@ impl Volume {
         }
         Ok((
             self.granules,
-            rsdos::available_granules(&self.image, self.granules),
+            rsdos::usable_granules(&self.image, self.granules),
         ))
     }
 
@@ -562,7 +562,7 @@ impl Volume {
             ascii: if ascii { 0xFF } else { 0x00 },
             data,
         };
-        rsdos::plan_write(&self.image, granules, usable, &file, self.overwrite)?
+        rsdos::plan_write(&self.image, granules, &usable, &file, self.overwrite)?
             .apply(&mut self.image)
     }
 
@@ -580,7 +580,7 @@ impl Volume {
             ascii: 0,
             data: &vec![0; len],
         };
-        match rsdos::plan_write(&self.image, granules, usable, &file, self.overwrite) {
+        match rsdos::plan_write(&self.image, granules, &usable, &file, self.overwrite) {
             Ok(_) => Ok(true),
             Err(Error::DiskFull { .. } | Error::DirectoryFull) => Ok(false),
             Err(e) => Err(e),
@@ -627,14 +627,14 @@ fn is_os9(image: &DiskImage) -> bool {
             .ok()
             .and_then(|n| image.sector_at(n).ok())
     };
-    let Some(lsn0) = sector(0) else {
+    let Some(lsn0) = sector(0).filter(|s| s.len() == 256) else {
         return false;
     };
-    let Some(fd) = sector(u24(&lsn0[8..11])) else {
+    let Some(fd) = sector(u24(&lsn0[8..11])).filter(|s| s.len() == 256) else {
         return false;
     };
     // The file descriptor's first segment is where the directory starts.
-    let Some(dir) = sector(u24(&fd[16..19])) else {
+    let Some(dir) = sector(u24(&fd[16..19])).filter(|s| s.len() == 256) else {
         return false;
     };
     dir[0] == 0x2E && dir[1] == 0xAE && dir[32] == 0xAE
@@ -649,6 +649,9 @@ fn is_dragondos(image: &DiskImage) -> bool {
     let Ok(sector) = image.sector(20, 0, 1) else {
         return false;
     };
+    if sector.len() != 256 {
+        return false;
+    }
     sector[0xFC] ^ sector[0xFE] == 0xFF
         && sector[0xFD] ^ sector[0xFF] == 0xFF
         && matches!(sector[0xFD], 18 | 36)

@@ -2,6 +2,7 @@
 //! `.dsk`, a JVC `.dsk` (or `.jvc`) or a VDK file. Nothing here knows about
 //! file systems. The layouts are described in [`crate::formats`].
 
+use crate::dmk::{self, Dmk};
 use crate::error::{Error, Result};
 
 /// The first two bytes of a VDK file.
@@ -28,6 +29,12 @@ pub enum Container {
     /// A Dragon `.vdk` file: a header of 12 or more bytes (starting `dk`),
     /// then the sectors.
     Vdk,
+    /// A `.dmk` file (or a `.dsk` that is really one): a 16-byte header,
+    /// then for each track the bytes a disk controller sees, with a table of
+    /// where its sectors are. It holds what a copy-protected disk needs and
+    /// raw images can't, so it is kept exactly as it is, and only the
+    /// sectors you ask to change are touched. See [`crate::formats`].
+    Dmk,
 }
 
 /// A disk's sectors, in memory. Changes are made here and written out
@@ -67,6 +74,9 @@ pub struct DiskImage {
     data: Vec<u8>,
     /// Bytes after the last whole sector, kept to write back as they were.
     trailing: Vec<u8>,
+    /// The sectors of a DMK image, and where they are in `data` (which for
+    /// one holds all the track records).
+    dmk: Option<Dmk>,
 }
 
 impl DiskImage {
@@ -94,6 +104,9 @@ impl DiskImage {
             )));
         }
         let header = match container {
+            Container::Dmk => {
+                return Err(Error::Unsupported("making new DMK images (not yet)".into()));
+            }
             Container::Raw | Container::Vdk if sector_size != 256 => {
                 return Err(Error::NotRepresentable(format!(
                     "this kind of file only holds 256-byte sectors, not {sector_size}"
@@ -130,6 +143,7 @@ impl DiskImage {
             count,
             data: vec![0; count as usize * sector_size],
             trailing: Vec::new(),
+            dmk: None,
         })
     }
 
@@ -151,8 +165,8 @@ impl DiskImage {
             return Ok(Self::from_raw(bytes));
         }
         // Before JVC: a DMK file's length says nothing about its header.
-        if looks_like_dmk(bytes) {
-            return Err(Error::Unsupported("DMK disk images (not yet)".into()));
+        if dmk::looks_like_dmk(bytes) {
+            return Self::from_dmk(bytes);
         }
         Self::from_jvc(bytes)
     }
@@ -168,6 +182,7 @@ impl DiskImage {
             count: (bytes.len() / 256) as u32,
             data: bytes.to_vec(),
             trailing: Vec::new(),
+            dmk: None,
         }
     }
 
@@ -212,6 +227,24 @@ impl DiskImage {
             count: count as u32,
             data: body[..count * sector_size].to_vec(),
             trailing: body[count * sector_size..].to_vec(),
+            dmk: None,
+        })
+    }
+
+    fn from_dmk(bytes: &[u8]) -> Result<Self> {
+        let map = Dmk::parse(&bytes[..dmk::HEADER_LEN], &bytes[dmk::HEADER_LEN..])?;
+        let count = u64::from(map.tracks) * u64::from(map.sides) * u64::from(map.spt);
+        Ok(Self {
+            container: Container::Dmk,
+            header: bytes[..dmk::HEADER_LEN].to_vec(),
+            sector_size: map.size,
+            sectors_per_track: map.spt,
+            sides: map.sides,
+            first_sector: map.first,
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            data: bytes[dmk::HEADER_LEN..].to_vec(),
+            trailing: Vec::new(),
+            dmk: Some(map),
         })
     }
 
@@ -251,6 +284,7 @@ impl DiskImage {
             count: (body.len() / 256) as u32,
             data: body.to_vec(),
             trailing: Vec::new(),
+            dmk: None,
         })
     }
 
@@ -298,7 +332,10 @@ impl DiskImage {
 
     /// Tracks on the disk (on each side). A last, short track counts.
     pub fn cylinders(&self) -> u32 {
-        self.count.div_ceil(self.sectors_per_track * self.sides)
+        match &self.dmk {
+            Some(dmk) => dmk.tracks,
+            None => self.count.div_ceil(self.sectors_per_track * self.sides),
+        }
     }
 
     /// Sectors on the whole disk.
@@ -325,7 +362,10 @@ impl DiskImage {
 
     /// Set every byte of every sector to `byte`.
     pub(crate) fn fill(&mut self, byte: u8) {
-        self.data.fill(byte);
+        // (A DMK image can't be made yet, so nothing formats one.)
+        if self.dmk.is_none() {
+            self.data.fill(byte);
+        }
     }
 
     /// The index of a sector from where it is on the disk.
@@ -363,8 +403,35 @@ impl DiskImage {
 
     /// The sector at this cylinder (counted from 0), side (0 or 1) and
     /// sector number (usually 1 to 18).
+    ///
+    /// On a DMK image this finds the sector as a disk controller does (the
+    /// first with that number in the track, whose ID field is intact and
+    /// names this cylinder), and returns it at its own size, which can
+    /// differ from [`DiskImage::sector_size`] on a protected disk. A sector
+    /// recorded in single density can't be read this way yet.
     pub fn sector(&self, cylinder: u32, side: u32, sector: u32) -> Result<&[u8]> {
+        if self.dmk.is_some() {
+            return self.dmk_sector(cylinder, side, sector);
+        }
         self.sector_at(self.index_of(cylinder, side, sector)?)
+    }
+
+    /// A sector of a DMK image.
+    fn dmk_sector(&self, cylinder: u32, side: u32, sector: u32) -> Result<&[u8]> {
+        let dmk = self.dmk.as_ref().expect("a DMK image");
+        let s = dmk
+            .find(cylinder, side, sector)
+            .ok_or(Error::SectorNotFound {
+                cylinder,
+                side,
+                sector,
+            })?;
+        if s.step != 1 {
+            return Err(Error::Unsupported(
+                "reading sectors recorded in single density from DMK images (not yet)".into(),
+            ));
+        }
+        Ok(&self.data[s.data..s.data + s.size])
     }
 
     /// Replace a sector; `bytes` must be exactly [`DiskImage::sector_size`]
@@ -376,18 +443,41 @@ impl DiskImage {
         sector: u32,
         bytes: &[u8],
     ) -> Result<()> {
+        if self.dmk.is_some() {
+            return Err(Error::Unsupported("changing DMK images (not yet)".into()));
+        }
         let index = self.index_of(cylinder, side, sector)?;
         self.write_sector_at(index, bytes)
     }
 
-    /// The sector with this index (see [`DiskImage`]).
+    /// The sector with this index (see [`DiskImage`]). On a DMK image the
+    /// index is worked out from the disk's usual layout, so a sector that
+    /// isn't there is [`Error::SectorNotFound`].
     pub fn sector_at(&self, index: u32) -> Result<&[u8]> {
+        if self.dmk.is_some() {
+            if index >= self.count {
+                return Err(Error::SectorIndexOutOfRange {
+                    index,
+                    count: self.count,
+                });
+            }
+            let per_cylinder = self.sides * self.sectors_per_track;
+            let within = index % per_cylinder;
+            return self.dmk_sector(
+                index / per_cylinder,
+                within / self.sectors_per_track,
+                within % self.sectors_per_track + self.first_sector,
+            );
+        }
         Ok(&self.data[self.slot(index)?])
     }
 
     /// Replace the sector with this index; `bytes` must be exactly
     /// [`DiskImage::sector_size`] long.
     pub fn write_sector_at(&mut self, index: u32, bytes: &[u8]) -> Result<()> {
+        if self.dmk.is_some() {
+            return Err(Error::Unsupported("changing DMK images (not yet)".into()));
+        }
         let slot = self.slot(index)?;
         if bytes.len() != self.sector_size {
             return Err(Error::WrongSectorLength {
@@ -398,25 +488,6 @@ impl DiskImage {
         self.data[slot].copy_from_slice(bytes);
         Ok(())
     }
-}
-
-/// Whether the file is a DMK image: a 16-byte header giving the tracks and
-/// the length of each track record, followed by that many whole records
-/// (or fewer, for a file with its last tracks missing, as some are).
-fn looks_like_dmk(bytes: &[u8]) -> bool {
-    if bytes.len() < 16 || !matches!(bytes[0], 0x00 | 0xFF) || bytes[1] == 0 {
-        return false;
-    }
-    let tracks = usize::from(bytes[1]);
-    let sides = if bytes[4] & 0x10 != 0 { 1 } else { 2 };
-    let track_len = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
-    // The range XRoar accepts: 0x0CC0 is a 3" single-density track, 0x2940
-    // a high-density one.
-    if !(0x0CC0..=0x2940).contains(&track_len) {
-        return false;
-    }
-    let body = bytes.len() - 16;
-    body > 0 && body.is_multiple_of(track_len) && body / track_len <= tracks * sides
 }
 
 /// The JVC size code for a sector length (`128 << code`).
@@ -569,27 +640,128 @@ mod tests {
     }
 
     #[test]
-    fn dmk_files_are_recognised_and_refused() {
+    fn dmk_files_open_and_are_kept_as_they_are() {
+        use crate::dmk::tests::{file, standard, track};
+        let mut records: Vec<Vec<u8>> = (0..3)
+            .map(|c| track(6400, true, &standard(c, 0, c * 16)))
+            .collect();
+        // Cylinder 2 is protected: a deleted sector, one with a wrong data
+        // CRC, and one naming another cylinder.
+        let mut odd = standard(2, 0, 0x30);
+        odd[2].mark = 0xF8;
+        odd[3].bad_data_crc = true;
+        odd[4].cylinder = 7;
+        records[2] = track(6400, true, &odd);
+        let bytes = file(3, true, 6400, &records);
+        let image = DiskImage::from_bytes(&bytes).unwrap();
+        assert_eq!(image.container(), Container::Dmk);
+        assert_eq!(
+            (image.cylinders(), image.sides(), image.sectors_per_track()),
+            (3, 1, 18)
+        );
+        assert_eq!(
+            (
+                image.sector_size(),
+                image.first_sector(),
+                image.sector_count()
+            ),
+            (256, 1, 54)
+        );
+        assert_eq!(image.header(), &bytes[..16]);
+        // Byte for byte as it was, odd sectors and all.
+        assert_eq!(image.to_bytes(), bytes);
+
+        // Sectors by place, and by index.
+        assert_eq!(image.sector(1, 0, 7).unwrap(), &[0x10 ^ 7; 256][..]);
+        assert_eq!(image.sector_at(18 + 6).unwrap(), &[0x10 ^ 7; 256][..]);
+        assert_eq!(image.sector_at(0).unwrap(), &[1; 256][..]);
+        // A sector the controller couldn't find is not found.
+        assert!(matches!(
+            image.sector(2, 0, 5),
+            Err(Error::SectorNotFound {
+                cylinder: 2,
+                side: 0,
+                sector: 5
+            })
+        ));
+        assert!(image.sector(2, 0, 4).is_ok()); // a wrong CRC is still data
+        assert!(image.sector(3, 0, 1).is_err());
+        assert!(image.sector(0, 1, 1).is_err());
+        assert!(matches!(
+            image.sector_at(54),
+            Err(Error::SectorIndexOutOfRange {
+                index: 54,
+                count: 54
+            })
+        ));
+    }
+
+    #[test]
+    fn dmk_sectors_of_other_sizes_keep_their_size() {
+        use crate::dmk::tests::{Sec, file, standard, track};
+        let odd: Vec<Sec> = (10..=13).map(|i| Sec::new(1, 0, i, 1024, i)).collect();
+        let records = vec![
+            track(6400, true, &standard(0, 0, 0)),
+            track(6400, true, &odd),
+        ];
+        let image = DiskImage::from_bytes(&file(2, true, 6400, &records)).unwrap();
+        let big = image.sector(1, 0, 12).unwrap();
+        assert_eq!((big.len(), big[0], image.sector_size()), (1024, 12, 256));
+    }
+
+    #[test]
+    fn dmk_single_density_sectors_are_found_but_not_yet_read() {
+        use crate::dmk::tests::{Sec, file, standard, track};
+        let sd = track(6400, false, &[Sec::new(1, 0, 1, 256, 0x66)]);
+        let records = vec![track(6400, true, &standard(0, 0, 0)), sd];
+        let bytes = file(2, true, 6400, &records);
+        let image = DiskImage::from_bytes(&bytes).unwrap();
+        assert!(matches!(image.sector(1, 0, 1), Err(Error::Unsupported(_))));
+        assert_eq!(image.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn dmk_files_with_nothing_on_them_or_cut_short() {
         // Header: not write protected, 35 tracks, 6,400 bytes a track,
-        // single sided.
+        // single sided; nothing recorded.
         let mut bytes = vec![0, 35, 0x00, 0x19, 0x10];
         bytes.extend(vec![0; 11]);
         bytes.extend(vec![0xE5; 35 * 6400]);
+        let image = DiskImage::from_bytes(&bytes).unwrap();
+        assert_eq!(image.container(), Container::Dmk);
         assert!(matches!(
-            DiskImage::from_bytes(&bytes),
-            Err(Error::Unsupported(_))
+            image.sector(0, 0, 1),
+            Err(Error::SectorNotFound { .. })
         ));
-        // Its last track missing is still a DMK file.
+        assert_eq!(image.to_bytes(), bytes);
+        // Its last track missing is still a DMK file, kept as it is.
         bytes.truncate(bytes.len() - 6400);
-        assert!(matches!(
-            DiskImage::from_bytes(&bytes),
-            Err(Error::Unsupported(_))
-        ));
+        let image = DiskImage::from_bytes(&bytes).unwrap();
+        assert_eq!(image.to_bytes(), bytes);
         // A track length that isn't a whole number of records isn't.
         bytes.push(0);
         assert!(matches!(
             DiskImage::from_bytes(&bytes),
             Err(Error::NotAnImage(_))
+        ));
+    }
+
+    #[test]
+    fn dmk_images_cannot_be_changed_or_made_yet() {
+        use crate::dmk::tests::{file, standard, track};
+        let bytes = file(1, true, 6400, &[track(6400, true, &standard(0, 0, 0))]);
+        let mut image = DiskImage::from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            image.write_sector(0, 0, 1, &[0; 256]),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            image.write_sector_at(0, &[0; 256]),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            DiskImage::new(Container::Dmk, 35, 1, 18, 256),
+            Err(Error::Unsupported(_))
         ));
     }
 

@@ -32,7 +32,9 @@ pub enum SectorUse {
     /// until it is freed.
     Unowned,
     /// Not part of the file system: the second side of a double-sided
-    /// image, or tracks beyond the disk's granules.
+    /// image, tracks beyond the disk's granules, or a sector the image
+    /// doesn't have (a cut-short file, or a protected disk's DMK image
+    /// with no such sector).
     Outside,
 }
 
@@ -117,6 +119,13 @@ impl fmt::Display for Problem {
     }
 }
 
+/// The index of a sector of the first side, if the image has it. (A DMK
+/// image of a protected disk can lack some, and a cut-short file the last.)
+fn present(image: &DiskImage, track: u32, sector: u32) -> Option<usize> {
+    let index = image.index_of(track, 0, sector).ok()?;
+    image.sector_at(index).ok().map(|_| index as usize)
+}
+
 /// Check an RS-DOS disk of `granules` granules: what each sector of the
 /// image is used for, in the order of the image's sectors, and the problems.
 pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
@@ -128,8 +137,8 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
 
     // Track 17: the FAT and directory, and the sectors nothing uses.
     for s in 1..=TRACK_SECTORS {
-        if let Ok(i) = image.index_of(DIR_TRACK, 0, s) {
-            map[i as usize] = match s {
+        if let Some(i) = present(image, DIR_TRACK, s) {
+            map[i] = match s {
                 FAT_SECTOR => SectorUse::System,
                 s if (FIRST_DIR_SECTOR..FIRST_DIR_SECTOR + DIR_SECTORS).contains(&s) => {
                     SectorUse::Directory(Vec::new())
@@ -188,8 +197,8 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
         };
         let (track, first) = rsdos::granule_position(g as u8);
         for s in 0..GRANULE_SECTORS as u32 {
-            if let Ok(i) = image.index_of(track, 0, first + s) {
-                map[i as usize] = use_of.clone();
+            if let Some(i) = present(image, track, first + s) {
+                map[i] = use_of.clone();
             }
         }
     }

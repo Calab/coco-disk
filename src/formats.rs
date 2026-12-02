@@ -46,6 +46,52 @@
 //! the tracks and sides (normally 18).
 
 //!
+//! ## DMK (`.dmk`, and many `.dsk` files)
+//! A DMK file keeps what a disk controller sees: the bytes of each track,
+//! gaps and all, so it can hold copy-protected disks that sector images
+//! can't. XRoar picks the reader from the file name's extension, so plenty of
+//! DMK files are named `.dsk`; this crate looks at what is in the file.
+//!
+//! | Header offset | Meaning |
+//! |---|---|
+//! | 0 | `$FF` if write protected, else `$00` |
+//! | 1 | tracks |
+//! | 2–3 | length of each track record, little-endian (6,400 is usual; 6,378 and 6,528 turn up) |
+//! | 4 | flags: bit 4 one side only; bit 6 or 7: a single-density byte is stored once, not twice |
+//! | 5–11 | not used |
+//! | 12–15 | zero (anything else is a specification for a real drive) |
+//!
+//! Then one record for each track and side, in the order cylinder 0 side 0,
+//! cylinder 0 side 1, cylinder 1 side 0, … (just the sides there are). A
+//! file can end early, with its last records missing. Each record starts
+//! with a table of 64 little-endian pointers, one for each sector's ID mark:
+//! 0 ends the table; bit 15 says the sector is double density (MFM);
+//! the low 14 bits are the offset from the start of the record to the
+//! `$FE` of the ID mark (so 128 or more). The rest of the record is the track
+//! as recorded; a single-density track stores every byte twice.
+//!
+//! A sector is its **ID field** (`$FE`, cylinder, side, sector number, size
+//! code, CRC; the size is `128 << code`) and, within 43 bytes of it in
+//! double density or 30 in single, its **data field**: a data mark (`$A1 $A1
+//! $A1` then `$F8` to `$FB` in double density, `$F8` to `$FB` alone in single;
+//! `$F8` and `$F9` mean deleted), the data, and a CRC. The CRC is CRC-CCITT
+//! (polynomial `$1021`) over the mark and data, or the ID mark and the four
+//! ID bytes; it starts from `$FFFF`, or in double density from `$CDB4`,
+//! which is what three `$A1` leave behind.
+//!
+//! **Finding a sector.** A controller looks for the first ID field in the
+//! track with the right sector number, the right cylinder and a good CRC
+//! (the drive's controller doesn't compare the side). A protected disk can
+//! use that: a second sector of the same number, a sector whose ID names
+//! another cylinder (never found), sectors of 1,024 bytes among the 256s,
+//! or data with a wrong CRC (found, but Disk BASIC gets an I/O error). This
+//! crate finds sectors the same way and keeps every byte of the file as it
+//! read it. The disk's usual sector size, sectors a track and first sector
+//! number are the commonest among its tracks, so a few protected tracks
+//! don't change them. Sectors are returned at their own size, but the file
+//! systems here only use 256-byte ones. Single-density sectors are found
+//! but can't be read yet; changing a DMK image isn't supported yet.
+//!
 //! # RS-DOS (Disk BASIC)
 //!
 //! A disk is 35 or 40 tracks (or more) of 18 sectors of 256 bytes, read

@@ -167,11 +167,11 @@ impl<'a> RsDos<'a> {
         g
     }
 
-    /// Granules not in use by any file, among the first `limit`.
-    pub fn free_granules(&self, limit: u32) -> u32 {
-        self.fat[..self.granules.min(limit) as usize]
-            .iter()
-            .filter(|&&b| b == FAT_FREE)
+    /// Granules not in use by any file, that can be used (see
+    /// [`usable_granules`]).
+    pub fn free_granules(&self, usable: &Usable) -> u32 {
+        (0..self.granules as usize)
+            .filter(|&g| self.fat[g] == FAT_FREE && usable[g])
             .count() as u32
     }
 
@@ -302,9 +302,20 @@ pub(crate) fn granule_position(g: u8) -> (u32, u32) {
     (track, (g % 2) * GRANULE_SECTORS as u32 + 1)
 }
 
-/// A sector of the disk's first side.
+/// A sector of the disk's first side. RS-DOS sectors are 256 bytes; a
+/// protected disk can have sectors of other sizes, which aren't part of the
+/// file system.
 fn track_sector(image: &DiskImage, track: u32, sector: u32) -> Result<&[u8]> {
-    image.sector(track, 0, sector)
+    let bytes = image.sector(track, 0, sector)?;
+    if bytes.len() == 256 {
+        Ok(bytes)
+    } else {
+        Err(Error::SectorNotFound {
+            cylinder: track,
+            side: 0,
+            sector,
+        })
+    }
 }
 
 /// Whether the disk holds RS-DOS, and if so, how many granules it has.
@@ -438,18 +449,20 @@ const NEW_FILE_PAIR: u32 = 16;
 /// worth are read only, for now).
 pub(crate) const MAX_WRITABLE_GRANULES: u32 = 78;
 
-/// How many of a disk's granules (counting from granule 0) are wholly in
-/// the image. An image file can end part way through a disk; what isn't
-/// there can't be written, so it isn't free space.
-pub(crate) fn available_granules(image: &DiskImage, granules: u32) -> u32 {
-    (0..granules)
-        .take_while(|&g| {
-            let (track, first) = granule_position(g as u8);
-            image
-                .sector(track, 0, first + GRANULE_SECTORS as u32 - 1)
-                .is_ok()
-        })
-        .count() as u32
+/// Which granules can be used, by granule number: those whose sectors are
+/// all in the image. An image file can end part way through a disk, and a
+/// protected disk's DMK image can lack sectors anywhere; a granule that
+/// isn't all there can't be written, so it isn't free space.
+pub(crate) type Usable = [bool; 256];
+
+pub(crate) fn usable_granules(image: &DiskImage, granules: u32) -> Usable {
+    let mut usable = [false; 256];
+    for g in 0..granules.min(256) {
+        let (track, first) = granule_position(g as u8);
+        usable[g as usize] =
+            (0..GRANULE_SECTORS as u32).all(|s| track_sector(image, track, first + s).is_ok());
+    }
+    usable
 }
 
 /// The free granule Disk BASIC would take, searching from the pair of
@@ -457,7 +470,7 @@ pub(crate) fn available_granules(image: &DiskImage, granules: u32) -> u32 {
 /// granule first), then the pair above, the pair below, two above, two
 /// below, and so on out to the ends of the disk. Found by running the real
 /// ROM on many free maps; see `formats`.
-pub(crate) fn find_free(fat: &[u8; 256], granules: u32, pair: u32) -> Option<u8> {
+pub(crate) fn find_free(fat: &[u8; 256], granules: u32, pair: u32, usable: &Usable) -> Option<u8> {
     let pairs = granules / 2;
     let probe = |t: u32| -> Option<u8> {
         if t >= pairs {
@@ -465,7 +478,7 @@ pub(crate) fn find_free(fat: &[u8; 256], granules: u32, pair: u32) -> Option<u8>
         }
         [2 * t, 2 * t + 1]
             .into_iter()
-            .find(|&g| fat[g as usize] == FAT_FREE)
+            .find(|&g| fat[g as usize] == FAT_FREE && usable[g as usize])
             .map(|g| g as u8)
     };
     if let Some(g) = probe(pair) {
@@ -592,8 +605,8 @@ fn put_dir(plan: &mut Plan, dir: &[[u8; 256]]) {
 }
 
 /// Plan writing a file, as Disk BASIC would save it. The FAT has `granules`
-/// entries; only the first `usable` of them (those whose sectors are in the
-/// image) can be given to the file. A file that's there
+/// entries; only the `usable` ones (those whose sectors are in the image)
+/// can be given to the file. A file that's there
 /// already is replaced if `overwrite`, as OPEN and SAVE do: it keeps its
 /// directory slot, its old granules are freed, and new ones are chosen;
 /// otherwise that's an error.
@@ -605,7 +618,7 @@ fn put_dir(plan: &mut Plan, dir: &[[u8; 256]]) {
 pub(crate) fn plan_write(
     image: &DiskImage,
     granules: u32,
-    usable: u32,
+    usable: &Usable,
     file: &NewFile<'_>,
     overwrite: bool,
 ) -> Result<Plan> {
@@ -641,9 +654,8 @@ pub(crate) fn plan_write(
     let total_sectors = file.data.len() / 256 + 1;
     let needed = total_sectors.div_ceil(GRANULE_SECTORS);
     let last_sectors = total_sectors - (needed - 1) * GRANULE_SECTORS;
-    let free = fat[..usable.min(granules) as usize]
-        .iter()
-        .filter(|&&b| b == FAT_FREE)
+    let free = (0..granules as usize)
+        .filter(|&g| fat[g] == FAT_FREE && usable[g])
         .count();
     if needed > free {
         return Err(Error::DiskFull {
@@ -654,7 +666,7 @@ pub(crate) fn plan_write(
     let mut chain = Vec::with_capacity(needed);
     let mut pair = NEW_FILE_PAIR;
     for _ in 0..needed {
-        let g = find_free(&fat, usable.min(granules), pair).expect("a free granule was counted");
+        let g = find_free(&fat, granules, pair, usable).expect("a free granule was counted");
         fat[usize::from(g)] = FAT_LAST; // taken, for the next search
         chain.push(g);
         pair = u32::from(g) / 2;
@@ -847,7 +859,7 @@ pub(crate) mod tests {
             assert_eq!(extent.size, data.len(), "{name}");
             assert_eq!(fs.read(&entry).unwrap(), data, "{name}");
         }
-        assert_eq!(fs.free_granules(68), 68 - (1 + 1 + 1 + 4));
+        assert_eq!(fs.free_granules(&all_usable()), 68 - (1 + 1 + 1 + 4));
         assert!(matches!(fs.find(b"NOPE"), Err(Error::NotFound(_))));
     }
 
@@ -897,6 +909,13 @@ pub(crate) mod tests {
         assert_eq!(detect(&small), None);
     }
 
+    /// Every granule of a 68-granule disk can be used.
+    pub fn all_usable() -> Usable {
+        let mut usable = [false; 256];
+        usable[..68].fill(true);
+        usable
+    }
+
     /// Free granules as a FAT: `used` ones are marked in use.
     fn fat_with(used: &[u8]) -> [u8; 256] {
         let mut fat = [0xFF; 256];
@@ -912,7 +931,7 @@ pub(crate) mod tests {
         let mut chain = Vec::new();
         let mut pair = NEW_FILE_PAIR;
         for _ in 0..k {
-            let g = find_free(&fat, 68, pair).unwrap();
+            let g = find_free(&fat, 68, pair, &all_usable()).unwrap();
             fat[usize::from(g)] = FAT_LAST;
             chain.push(g);
             pair = u32::from(g) / 2;
@@ -953,11 +972,17 @@ pub(crate) mod tests {
         assert_eq!(chain_for(&twenty, 1), [30]);
         // Nothing free.
         let all: Vec<u8> = (0..68).collect();
-        assert_eq!(find_free(&fat_with(&all), 68, NEW_FILE_PAIR), None);
+        assert_eq!(
+            find_free(&fat_with(&all), 68, NEW_FILE_PAIR, &all_usable()),
+            None
+        );
         // Only the ends free: pair 0 is 16 pairs from the start, pair 33 is 17.
         let mut ends = all.clone();
         ends.retain(|&g| g != 0 && g != 67);
-        assert_eq!(find_free(&fat_with(&ends), 68, NEW_FILE_PAIR), Some(0));
+        assert_eq!(
+            find_free(&fat_with(&ends), 68, NEW_FILE_PAIR, &all_usable()),
+            Some(0)
+        );
     }
 
     fn blank() -> DiskImage {
@@ -976,7 +1001,8 @@ pub(crate) mod tests {
             data,
         };
         let granules = if image.cylinders() == 40 { 78 } else { 68 };
-        plan_write(image, granules, granules, &file, overwrite)?.apply(image)
+        let usable = usable_granules(image, granules);
+        plan_write(image, granules, &usable, &file, overwrite)?.apply(image)
     }
 
     #[test]
@@ -1064,7 +1090,7 @@ pub(crate) mod tests {
         put(&mut image, "BIG.DAT", &big, true).unwrap();
         let fs = RsDos::open(&image, 68).unwrap();
         assert_eq!(fs.entries().unwrap().len(), 1);
-        assert_eq!(fs.free_granules(68), 68 - 61);
+        assert_eq!(fs.free_granules(&all_usable()), 68 - 61);
     }
 
     #[test]
@@ -1130,7 +1156,9 @@ pub(crate) mod tests {
             ascii: 0xFF,
             data: &vec![9; 49 * 2304 - 1],
         };
-        plan_write(&image, 68, 50, &file, false)
+        let mut fifty = [false; 256];
+        fifty[..50].fill(true);
+        plan_write(&image, 68, &fifty, &file, false)
             .unwrap()
             .apply(&mut image)
             .unwrap();
@@ -1147,15 +1175,13 @@ pub(crate) mod tests {
             ..file
         };
         assert_eq!(
-            plan_write(&image, 68, 50, &big, false).unwrap_err(),
+            plan_write(&image, 68, &fifty, &big, false).unwrap_err(),
             Error::DiskFull {
                 needed: 51,
                 free: 1
             }
         );
-        assert_eq!(
-            available_granules(&DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap(), 68),
-            68
-        );
+        let usable = usable_granules(&DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap(), 68);
+        assert!(usable[..68].iter().all(|&u| u) && !usable[68]);
     }
 }

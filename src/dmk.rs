@@ -1,0 +1,488 @@
+//! DMK disk images: a record of bytes for each track, as a disk controller
+//! sees them, with a table of where the sectors are. See
+//! [`crate::formats`] for the layout.
+//!
+//! This reads the table, so sectors can be found by cylinder, side and
+//! sector number as the controller would. The bytes themselves are kept
+//! exactly as read, so an image written back is as it was, protection and
+//! all.
+
+use crate::error::{Error, Result};
+
+/// The header at the start of a file.
+pub(crate) const HEADER_LEN: usize = 16;
+/// The table of sector pointers at the start of each track record.
+pub(crate) const TRACK_HEADER_LEN: usize = 128;
+/// Sector pointers a track record's table holds.
+const MAX_IDAMS: usize = TRACK_HEADER_LEN / 2;
+/// The shortest and longest track record XRoar accepts: 0x0CC0 is a 3"
+/// single-density track, 0x2940 a high-density one.
+pub(crate) const TRACK_LEN_RANGE: std::ops::RangeInclusive<usize> = 0x0CC0..=0x2940;
+/// Flag in the header: only one side.
+const FLAG_SINGLE_SIDED: u8 = 0x10;
+/// Flags in the header: single-density bytes are stored once, not twice.
+const FLAG_ONE_BYTE_SD: u8 = 0x40;
+const FLAG_IGNORE_DENSITY: u8 = 0x80;
+/// In a sector pointer: the sector is double density.
+const POINTER_DOUBLE_DENSITY: u16 = 0x8000;
+const POINTER_OFFSET_MASK: u16 = 0x3FFF;
+/// How far past a sector's ID field the controller looks for its data
+/// mark, in bytes of the track (single and double density).
+const DAM_WINDOW_SD: usize = 30;
+const DAM_WINDOW_DD: usize = 43;
+/// CRC starting values: after the three `$A1` of a double-density mark, and
+/// at the start of a single-density one.
+const CRC_INIT_DD: u16 = 0xCDB4;
+const CRC_INIT_SD: u16 = 0xFFFF;
+
+/// The CRC the floppy controllers use (CRC-CCITT, polynomial `$1021`),
+/// continuing from `crc`.
+pub(crate) fn crc16(mut crc: u16, bytes: &[u8]) -> u16 {
+    for &byte in bytes {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// One sector found in a track record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DmkSector {
+    /// The sector number in its ID field.
+    pub id: u8,
+    /// The cylinder and side in its ID field. (A protected disk can name
+    /// the wrong ones.)
+    pub id_cylinder: u8,
+    pub id_side: u8,
+    /// Bytes of data (128 to 1,024), from the ID field's size code.
+    pub size: usize,
+    /// Where the data starts, in the track records (all of them, one after
+    /// another), and the gap between one byte and the next: 2 for
+    /// single-density tracks, which store each byte twice.
+    pub data: usize,
+    pub step: usize,
+    pub double_density: bool,
+    /// The data mark says the sector is deleted (`$F8` or `$F9`).
+    pub deleted: bool,
+    /// The ID field's CRC is right.
+    pub id_crc_ok: bool,
+    /// The data's CRC is right.
+    pub data_crc_ok: bool,
+}
+
+/// A DMK image's sectors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dmk {
+    /// Bytes in each track record.
+    pub track_len: usize,
+    pub tracks: u32,
+    pub sides: u32,
+    pub write_protected: bool,
+    /// The sectors of each track record, in the order of the record's
+    /// table; record *n* is cylinder *n* / sides, side *n* % sides.
+    pub records: Vec<Vec<DmkSector>>,
+    /// The disk's usual sector size, sectors a track and first sector
+    /// number, for addressing sectors by index (see [`crate::DiskImage`]).
+    pub size: usize,
+    pub spt: u32,
+    pub first: u32,
+}
+
+/// Whether the bytes begin a DMK file: a 16-byte header with the tracks and
+/// the length of each track record, then that many whole records (or
+/// fewer, for a file with its last tracks missing, as some are).
+pub(crate) fn looks_like_dmk(bytes: &[u8]) -> bool {
+    if bytes.len() < HEADER_LEN || !matches!(bytes[0], 0x00 | 0xFF) || bytes[1] == 0 {
+        return false;
+    }
+    // Non-zero bytes at the end of the header are a specification for a
+    // real floppy drive.
+    if bytes[12..16] != [0; 4] {
+        return false;
+    }
+    let tracks = usize::from(bytes[1]);
+    let sides = if bytes[4] & FLAG_SINGLE_SIDED != 0 {
+        1
+    } else {
+        2
+    };
+    let track_len = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    if !TRACK_LEN_RANGE.contains(&track_len) {
+        return false;
+    }
+    let body = bytes.len() - HEADER_LEN;
+    body > 0 && body.is_multiple_of(track_len) && body / track_len <= tracks * sides
+}
+
+impl Dmk {
+    /// Read the header and find the sectors of every track record in
+    /// `records` (the file after its header).
+    pub fn parse(header: &[u8], records: &[u8]) -> Result<Self> {
+        let tracks = u32::from(header[1]);
+        let flags = header[4];
+        let sides = if flags & FLAG_SINGLE_SIDED != 0 { 1 } else { 2 };
+        let track_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let one_byte = flags & (FLAG_ONE_BYTE_SD | FLAG_IGNORE_DENSITY) != 0;
+        if tracks == 0 || !TRACK_LEN_RANGE.contains(&track_len) {
+            return Err(Error::NotAnImage(format!(
+                "a DMK file, but with {tracks} tracks of {track_len} bytes"
+            )));
+        }
+        let mut all = Vec::new();
+        for n in 0..(tracks * sides) as usize {
+            let start = n * track_len;
+            let record = records.get(start..).unwrap_or(&[]);
+            let record = &record[..record.len().min(track_len)];
+            all.push(find_sectors(record, start, one_byte));
+        }
+        let (size, spt, first) = usual_layout(&all);
+        Ok(Self {
+            track_len,
+            tracks,
+            sides,
+            write_protected: header[0] == 0xFF,
+            records: all,
+            size,
+            spt,
+            first,
+        })
+    }
+
+    /// The sector a disk controller would find for this cylinder, side and
+    /// sector number: the first in the record's table with that number whose
+    /// ID field is intact and names that cylinder. (The side in an ID
+    /// field isn't compared, as the drive's controller doesn't.)
+    pub fn find(&self, cylinder: u32, side: u32, id: u32) -> Option<&DmkSector> {
+        if cylinder >= self.tracks || side >= self.sides {
+            return None;
+        }
+        self.records[(cylinder * self.sides + side) as usize]
+            .iter()
+            .find(|s| u32::from(s.id) == id && u32::from(s.id_cylinder) == cylinder && s.id_crc_ok)
+    }
+}
+
+/// The sectors in one track record, which starts at `base` in the records.
+fn find_sectors(record: &[u8], base: usize, one_byte: bool) -> Vec<DmkSector> {
+    let mut sectors = Vec::new();
+    if record.len() < TRACK_HEADER_LEN {
+        return sectors;
+    }
+    for i in 0..MAX_IDAMS {
+        let pointer = u16::from_le_bytes([record[2 * i], record[2 * i + 1]]);
+        if pointer == 0 {
+            break;
+        }
+        let double_density = pointer & POINTER_DOUBLE_DENSITY != 0;
+        let at = usize::from(pointer & POINTER_OFFSET_MASK);
+        let step = if double_density || one_byte { 1 } else { 2 };
+        if at < TRACK_HEADER_LEN || at + 7 * step > record.len() || record[at] != 0xFE {
+            continue;
+        }
+        let byte = |k: usize| record[at + k * step];
+        let id_field: Vec<u8> = (0..7).map(byte).collect();
+        let init = if double_density {
+            CRC_INIT_DD
+        } else {
+            CRC_INIT_SD
+        };
+        let id_crc_ok =
+            crc16(init, &id_field[..5]) == u16::from_be_bytes([id_field[5], id_field[6]]);
+        let size = 128usize << (id_field[4] & 3);
+        let mut sector = DmkSector {
+            id: id_field[3],
+            id_cylinder: id_field[1],
+            id_side: id_field[2],
+            size,
+            data: 0,
+            step,
+            double_density,
+            deleted: false,
+            id_crc_ok,
+            data_crc_ok: false,
+        };
+        // The data mark follows within a window; without one the sector
+        // has no data, and isn't one.
+        let Some(mark) = find_data_mark(record, at + 7 * step, step, double_density) else {
+            continue;
+        };
+        let data = mark + step;
+        if data + (size + 2) * step > record.len() {
+            continue;
+        }
+        let mut field = vec![record[mark]];
+        field.extend((0..size).map(|k| record[data + k * step]));
+        let stored =
+            u16::from_be_bytes([record[data + size * step], record[data + (size + 1) * step]]);
+        sector.data = base + data;
+        sector.deleted = matches!(record[mark], 0xF8 | 0xF9);
+        sector.data_crc_ok = crc16(init, &field) == stored;
+        sectors.push(sector);
+    }
+    sectors
+}
+
+/// The position of the data mark (`$F8` to `$FB`) after an ID field.
+fn find_data_mark(record: &[u8], start: usize, step: usize, double_density: bool) -> Option<usize> {
+    if double_density {
+        (0..=DAM_WINDOW_DD)
+            .map(|i| start + i)
+            .take_while(|&p| p + 3 < record.len())
+            .find(|&p| record[p..p + 3] == [0xA1; 3] && (0xF8..=0xFB).contains(&record[p + 3]))
+            .map(|p| p + 3)
+    } else {
+        (0..=DAM_WINDOW_SD)
+            .map(|i| start + i * step)
+            .take_while(|&p| p < record.len())
+            .find(|&p| (0xF8..=0xFB).contains(&record[p]))
+    }
+}
+
+/// The disk's usual sector size, sectors a track and first sector number:
+/// whichever is most common among the sectors of the tracks, so that a
+/// disk with a few protected tracks still has the layout of the rest.
+fn usual_layout(records: &[Vec<DmkSector>]) -> (usize, u32, u32) {
+    fn most_common<T: Ord + Copy>(items: impl Iterator<Item = T>, default: T) -> T {
+        let mut counts = std::collections::BTreeMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0usize) += 1;
+        }
+        // The most common; the smaller on a tie.
+        counts
+            .into_iter()
+            .max_by_key(|&(item, n)| (n, std::cmp::Reverse(item)))
+            .map_or(default, |(item, _)| item)
+    }
+    let size = most_common(records.iter().flatten().map(|s| s.size), 256);
+    let spt = most_common(
+        records
+            .iter()
+            .map(|r| r.iter().filter(|s| s.size == size).count() as u32)
+            .filter(|&n| n > 0),
+        18,
+    );
+    let first = most_common(
+        records.iter().filter_map(|r| {
+            r.iter()
+                .filter(|s| s.size == size)
+                .map(|s| u32::from(s.id))
+                .min()
+        }),
+        1,
+    );
+    (size, spt, first)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One sector to put in a track built by [`track`].
+    pub struct Sec {
+        pub cylinder: u8,
+        pub side: u8,
+        pub id: u8,
+        pub data: Vec<u8>,
+        /// The data mark: `$FB` normally, `$F8` for a deleted sector.
+        pub mark: u8,
+        pub bad_data_crc: bool,
+    }
+
+    impl Sec {
+        pub fn new(cylinder: u8, side: u8, id: u8, size: usize, fill: u8) -> Self {
+            Self {
+                cylinder,
+                side,
+                id,
+                data: vec![fill; size],
+                mark: 0xFB,
+                bad_data_crc: false,
+            }
+        }
+    }
+
+    /// A track record of `len` bytes holding these sectors, double density
+    /// (or single, with every byte stored twice), laid out as a controller
+    /// formats it: gaps, ID fields, data fields.
+    pub fn track(len: usize, double_density: bool, sectors: &[Sec]) -> Vec<u8> {
+        let (gap, init) = if double_density {
+            (0x4E, CRC_INIT_DD)
+        } else {
+            (0xFF, CRC_INIT_SD)
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut pointers = Vec::new();
+        bytes.extend(std::iter::repeat_n(gap, 40));
+        for s in sectors {
+            bytes.extend(std::iter::repeat_n(0x00, 12));
+            if double_density {
+                bytes.extend([0xA1; 3]);
+            }
+            pointers.push((TRACK_HEADER_LEN + bytes.len()) as u16);
+            let size_code = (s.data.len() / 128).trailing_zeros() as u8;
+            let mut id = vec![0xFE, s.cylinder, s.side, s.id, size_code];
+            let crc = crc16(init, &id);
+            id.extend(crc.to_be_bytes());
+            bytes.extend(id);
+            // The gap between the ID field and the data: shorter in single
+            // density, so the data mark is within the controller's window.
+            let (gap2, sync2) = if double_density { (22, 12) } else { (11, 6) };
+            bytes.extend(std::iter::repeat_n(gap, gap2));
+            bytes.extend(std::iter::repeat_n(0x00, sync2));
+            if double_density {
+                bytes.extend([0xA1; 3]);
+            }
+            let mut field = vec![s.mark];
+            field.extend(&s.data);
+            let mut crc = crc16(init, &field);
+            if s.bad_data_crc {
+                crc ^= 0x1234;
+            }
+            field.extend(crc.to_be_bytes());
+            bytes.extend(field);
+            bytes.extend(std::iter::repeat_n(gap, 24));
+        }
+        if !double_density {
+            bytes = bytes.iter().flat_map(|&b| [b, b]).collect();
+            for p in &mut pointers {
+                *p = (TRACK_HEADER_LEN + 2 * (usize::from(*p) - TRACK_HEADER_LEN)) as u16;
+            }
+        }
+        let mut record = vec![0; TRACK_HEADER_LEN];
+        for (i, p) in pointers.iter().enumerate() {
+            let p = if double_density {
+                p | POINTER_DOUBLE_DENSITY
+            } else {
+                *p
+            };
+            record[2 * i..2 * i + 2].copy_from_slice(&p.to_le_bytes());
+        }
+        record.extend(bytes);
+        assert!(record.len() <= len, "sectors don't fit in a track of {len}");
+        record.resize(len, gap);
+        record
+    }
+
+    /// A DMK file: this header and these track records.
+    pub fn file(tracks: u8, single_sided: bool, track_len: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0, tracks];
+        out.extend((track_len as u16).to_le_bytes());
+        out.push(if single_sided { FLAG_SINGLE_SIDED } else { 0 });
+        out.resize(HEADER_LEN, 0);
+        for r in records {
+            out.extend(r);
+        }
+        out
+    }
+
+    /// 18 sectors numbered 1 to 18 on cylinder `cyl`, filled with `fill`.
+    pub fn standard(cyl: u8, side: u8, fill: u8) -> Vec<Sec> {
+        (1..=18)
+            .map(|id| Sec::new(cyl, side, id, 256, fill ^ id))
+            .collect()
+    }
+
+    #[test]
+    fn crc_matches_the_controllers() {
+        // A known value: the CRC-CCITT of "123456789" from $FFFF is $29B1.
+        assert_eq!(crc16(0xFFFF, b"123456789"), 0x29B1);
+        // Three $A1 bytes leave the double-density starting value.
+        assert_eq!(crc16(0xFFFF, &[0xA1; 3]), CRC_INIT_DD);
+    }
+
+    #[test]
+    fn finds_double_and_single_density_sectors() {
+        let dd = track(6400, true, &standard(0, 0, 0x10));
+        let sd = track(
+            6400,
+            false,
+            &[Sec::new(1, 0, 1, 128, 0x55), Sec::new(1, 0, 2, 256, 0x66)],
+        );
+        let bytes = file(2, true, 6400, &[dd, sd]);
+        assert!(looks_like_dmk(&bytes));
+        let dmk = Dmk::parse(&bytes[..HEADER_LEN], &bytes[HEADER_LEN..]).unwrap();
+        assert_eq!((dmk.tracks, dmk.sides), (2, 1));
+        assert_eq!(dmk.records[0].len(), 18);
+        let s = dmk.find(0, 0, 5).unwrap();
+        assert!(s.double_density && s.id_crc_ok && s.data_crc_ok && !s.deleted);
+        assert_eq!((s.size, s.step), (256, 1));
+        let at = HEADER_LEN + s.data;
+        assert!(bytes[at..at + 256].iter().all(|&b| b == 0x10 ^ 5));
+        // Single density: each byte stored twice.
+        let s = dmk.find(1, 0, 2).unwrap();
+        assert!(!s.double_density && s.data_crc_ok);
+        assert_eq!((s.size, s.step), (256, 2));
+        assert_eq!(bytes[HEADER_LEN + s.data], 0x66);
+        assert_eq!(bytes[HEADER_LEN + s.data + 1], 0x66);
+        assert_eq!(dmk.find(1, 0, 1).unwrap().size, 128);
+        assert!(dmk.find(0, 0, 19).is_none());
+        assert!(dmk.find(2, 0, 1).is_none());
+        assert!(dmk.find(0, 1, 1).is_none());
+    }
+
+    #[test]
+    fn protected_sectors_are_seen_as_a_controller_would() {
+        let mut sectors = standard(0, 0, 0x20);
+        sectors[2].mark = 0xF8; // sector 3 deleted
+        sectors[3].bad_data_crc = true; // sector 4's data CRC is wrong
+        sectors[4].cylinder = 9; // sector 5 names another cylinder
+        let dd = track(6400, true, &sectors[..18]);
+        let dmk_bytes = file(1, true, 6400, &[dd]);
+        let dmk = Dmk::parse(&dmk_bytes[..HEADER_LEN], &dmk_bytes[HEADER_LEN..]).unwrap();
+        assert!(dmk.find(0, 0, 3).unwrap().deleted);
+        assert!(!dmk.find(0, 0, 4).unwrap().data_crc_ok);
+        // The controller can't find a sector whose ID names another cylinder.
+        assert!(dmk.find(0, 0, 5).is_none());
+        assert_eq!(dmk.records[0].len(), 18);
+        // The usual layout is that of most sectors.
+        assert_eq!((dmk.size, dmk.spt, dmk.first), (256, 18, 1));
+    }
+
+    #[test]
+    fn usual_layout_ignores_a_few_odd_tracks() {
+        let normal = |c| track(6400, true, &standard(c, 0, 0));
+        let odd: Vec<Sec> = (10..=13).map(|i| Sec::new(2, 0, i, 1024, 0)).collect();
+        let records = vec![normal(0), normal(1), track(6400, true, &odd), normal(3)];
+        let bytes = file(4, true, 6400, &records);
+        let dmk = Dmk::parse(&bytes[..HEADER_LEN], &bytes[HEADER_LEN..]).unwrap();
+        assert_eq!((dmk.size, dmk.spt, dmk.first), (256, 18, 1));
+        assert_eq!(dmk.find(2, 0, 10).unwrap().size, 1024);
+    }
+
+    #[test]
+    fn a_file_with_its_last_track_missing() {
+        let records = vec![
+            track(6400, true, &standard(0, 0, 1)),
+            track(6400, true, &standard(1, 0, 1)),
+        ];
+        let bytes = file(3, true, 6400, &records);
+        assert!(looks_like_dmk(&bytes));
+        let dmk = Dmk::parse(&bytes[..HEADER_LEN], &bytes[HEADER_LEN..]).unwrap();
+        assert!(dmk.find(1, 0, 18).is_some());
+        assert!(dmk.find(2, 0, 1).is_none());
+        // A header whose real-drive bytes are set isn't one of ours.
+        let mut other = bytes.clone();
+        other[12] = 0x78;
+        assert!(!looks_like_dmk(&other));
+    }
+
+    #[test]
+    fn pointers_to_nothing_are_skipped() {
+        let mut record = track(6400, true, &standard(0, 0, 0));
+        // Point the first entry into the header, and the second at a byte
+        // that isn't an ID mark.
+        record[0..2].copy_from_slice(&(0x8000u16 | 5).to_le_bytes());
+        record[2..4].copy_from_slice(&(0x8000u16 | 200).to_le_bytes());
+        let bytes = file(1, true, 6400, &[record]);
+        let dmk = Dmk::parse(&bytes[..HEADER_LEN], &bytes[HEADER_LEN..]).unwrap();
+        assert_eq!(dmk.records[0].len(), 16);
+        assert!(dmk.find(0, 0, 1).is_none() && dmk.find(0, 0, 2).is_none());
+        assert!(dmk.find(0, 0, 3).is_some());
+    }
+}
