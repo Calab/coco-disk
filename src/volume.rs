@@ -127,6 +127,15 @@ pub enum Layout {
     Os9Ds80,
     /// DragonDOS on 40 tracks, one side: 720 sectors, 184,320 bytes.
     DragonDos40,
+    /// DragonDOS, 80 tracks, one side: 1,440 sectors. Made as DragonDOS 4.x's
+    /// `DSKINIT` makes it, with all of it free (1.0 and 1.1c mark only the first
+    /// 720 sectors free).
+    DragonDos80,
+    /// DragonDOS, 40 tracks, two sides: 1,440 sectors, 36 to a track.
+    DragonDosDs40,
+    /// DragonDOS, 80 tracks, two sides: 2,880 sectors, the most DragonDOS's
+    /// bitmap can hold.
+    DragonDosDs80,
     /// An OS-9 hard disk image of this many sectors of 256 bytes (a multiple
     /// of 18, and no more than 524,280, the most a bitmap with a bit for each
     /// sector can map). Hard disk images are raw: only [`Container::Raw`]
@@ -139,7 +148,10 @@ impl Layout {
     pub fn file_system(self) -> FileSystem {
         match self {
             Layout::RsDos35 | Layout::RsDos40 => FileSystem::RsDos,
-            Layout::DragonDos40 => FileSystem::DragonDos,
+            Layout::DragonDos40
+            | Layout::DragonDos80
+            | Layout::DragonDosDs40
+            | Layout::DragonDosDs80 => FileSystem::DragonDos,
             _ => FileSystem::Os9,
         }
     }
@@ -149,8 +161,12 @@ impl Layout {
     pub fn tracks(self) -> u32 {
         match self {
             Layout::RsDos35 | Layout::Os9Ss35 => 35,
-            Layout::RsDos40 | Layout::Os9Ss40 | Layout::Os9Ds40 | Layout::DragonDos40 => 40,
-            Layout::Os9Ds80 => 80,
+            Layout::RsDos40
+            | Layout::Os9Ss40
+            | Layout::Os9Ds40
+            | Layout::DragonDos40
+            | Layout::DragonDosDs40 => 40,
+            Layout::Os9Ds80 | Layout::DragonDos80 | Layout::DragonDosDs80 => 80,
             Layout::Os9HardDisk(sectors) => sectors / 18,
         }
     }
@@ -158,7 +174,7 @@ impl Layout {
     /// Sides the disk has.
     pub fn sides(self) -> u32 {
         match self {
-            Layout::Os9Ds40 | Layout::Os9Ds80 => 2,
+            Layout::Os9Ds40 | Layout::Os9Ds80 | Layout::DragonDosDs40 | Layout::DragonDosDs80 => 2,
             _ => 1,
         }
     }

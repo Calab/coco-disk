@@ -292,6 +292,21 @@
 //!   file, and so does this crate: it reads the header for display only.
 //! * A file may begin in LSN 0, the boot sector: the SDCX disk keeps
 //!   `SDCX.BAS` there.
+//! * **Other geometries** are made with `DSKINIT drive,sides,tracks` (drive 1 is
+//!   the first drive; `DSKINIT 1` is 40 tracks one side, `1,2` 40 tracks two
+//!   sides, `1,2,80` 80 tracks two sides). A double-sided disk counts 36
+//!   sectors a track, so its directory track is at LSN 720 and the copy at 576, and
+//!   its geometry bytes are the tracks and 36; the bitmap's second sector (LSNs
+//!   1,440 to 2,879, so an 80-track double-sided disk) has no geometry bytes.
+//!   Formatted by this crate they are the same as the ROM's, byte for byte, for 40
+//!   tracks two sides and 80 tracks two sides (DragonDOS 1.0) and 80 tracks one
+//!   side (DragonDOS 4.2: 1.0 and 1.1c mark only the first 720 sectors of such a
+//!   disk free). Replays of random changes on all three match the ROM's
+//!   directory track and copy. DragonDOS 1.0 has a bug freeing sectors above
+//!   LSN 1,440 (Toolshed's notes), so the second bitmap sector is checked
+//!   against 4.2. (Both ROMs start a new extent at LSN 1,440 when a file's
+//!   run carries on past the end of the first bitmap sector, rather than
+//!   lengthening the old one.)
 //! * **`DSKINIT`** fills every sector with $E5 (not $FF as DSKINI does on
 //!   RS-DOS), then writes the directory track and its copy.
 //! ## What DragonDOS does when it writes

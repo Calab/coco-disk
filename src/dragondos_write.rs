@@ -4,8 +4,7 @@
 //! follows; see [`crate::formats`]).
 //!
 //! Every change is planned in memory first and only a finished [`Plan`]
-//! touches the image, so a change either happens entirely or not at all. Only
-//! single-sided 40-track disks can be changed for now.
+//! touches the image, so a change either happens entirely or not at all.
 
 use std::collections::BTreeMap;
 
@@ -372,7 +371,10 @@ impl<'a> Editor<'a> {
                 let (lsn, count) = self.allocate(hint)?;
                 self.spare_lsn = lsn;
                 self.spare_count = count;
-                new_extent = lsn != hint;
+                // (A run that begins where the file left off goes in the same
+                // extent, except across the end of a bitmap sector: the real
+                // ROMs start a new extent at LSN 1,440.)
+                new_extent = lsn != hint || hint.is_multiple_of(BITMAP_LSNS);
             }
             self.entry_mut(last)[24] = size as u8;
         } else {
@@ -463,11 +465,15 @@ fn shown(name: &[u8; 8], ext: &[u8; 3]) -> String {
     String::from_utf8_lossy(&dragondos::display(name, ext)).into_owned()
 }
 
-/// Whether the disk can be changed: one side, 40 tracks.
+/// Whether the disk can be changed: DragonDOS's geometries, 21 to 80 tracks
+/// of 18 sectors a side, one side or two.
 pub(crate) fn check_writable(fs: &DragonDos<'_>) -> Result<()> {
-    if fs.spt != TRACK_SECTORS || fs.tracks != 40 {
+    if !matches!(fs.spt, 18 | 36)
+        || !(21..=80).contains(&fs.tracks)
+        || fs.total != fs.tracks * fs.spt
+    {
         return Err(Error::Unsupported(
-            "changing double-sided or 80-track DragonDOS disks (they can be read)".into(),
+            "changing a DragonDOS disk of that size (the image holds less than the disk, or the disk is outside 21 to 80 tracks)".into(),
         ));
     }
     Ok(())
@@ -752,19 +758,42 @@ mod tests {
     }
 
     #[test]
-    fn bad_names_and_double_sided_disks() {
+    fn bad_names() {
         let mut v = vol();
         assert!(matches!(v.write("a b", b"x", &o()), Err(Error::BadName(_))));
         assert!(v.check_name("FINE.TXT").is_ok());
         assert!(v.check_name("TOOLONGNAME").is_err());
-        let mut ds = crate::DiskImage::new(Container::Raw, 40, 2, 18, 256).unwrap();
-        crate::dragondos::format(&mut ds).unwrap();
-        let mut ds = Volume::open(ds).unwrap();
-        assert_eq!(ds.file_system(), crate::FileSystem::DragonDos);
-        assert!(matches!(
-            ds.write("A", b"x", &o()),
-            Err(Error::Unsupported(_))
-        ));
-        let _ = &mut ds;
+    }
+
+    #[test]
+    fn every_geometry_formats_clean_and_takes_files() {
+        for (layout, container, sectors) in [
+            (Layout::DragonDos40, Container::Raw, 720),
+            (Layout::DragonDos80, Container::Jvc, 1440),
+            (Layout::DragonDosDs40, Container::Jvc, 1440),
+            (Layout::DragonDosDs80, Container::Jvc, 2880),
+            (Layout::DragonDosDs80, Container::Dmk, 2880),
+            (Layout::DragonDosDs40, Container::Sdf, 1440),
+        ] {
+            let mut v = Volume::format(layout, container).unwrap();
+            assert_eq!(v.file_system(), crate::FileSystem::DragonDos, "{layout:?}");
+            assert_eq!(v.image().sector_count(), sectors, "{layout:?}");
+            assert_eq!(v.validate_strict().unwrap(), [], "{layout:?}");
+            assert_eq!(v.free_sectors().unwrap(), sectors - 36, "{layout:?}");
+            // enough data to go past the first bitmap sector's 1,440 sectors
+            let big: Vec<u8> = (0..(sectors as usize - 60) * 256)
+                .map(|n| (n % 251) as u8)
+                .collect();
+            v.write("BIG", &big, &o())
+                .unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+            v.write("SMALL.TXT", b"hello", &o()).unwrap();
+            assert_eq!(v.read("BIG").unwrap(), big, "{layout:?}");
+            assert_eq!(v.validate_strict().unwrap(), [], "{layout:?} after");
+            v.delete("BIG").unwrap();
+            assert_eq!(v.free_sectors().unwrap(), sectors - 36 - 1, "{layout:?}");
+            let again =
+                Volume::open(crate::DiskImage::from_bytes(&v.image().to_bytes()).unwrap()).unwrap();
+            assert_eq!(again.read("SMALL.TXT").unwrap(), b"hello", "{layout:?}");
+        }
     }
 }

@@ -70,8 +70,8 @@ dates, and `/`-separated directories), and any problems found on the disk.
 - check a name before using it, and say whether a file would fit;
 - format blank disks: RS-DOS with 35 or 40 tracks; OS-9 with 35 or 40
   tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
-  of up to 524,280 sectors; DragonDOS with 40 tracks single-sided; in any
-  container;
+  of up to 524,280 sectors; DragonDOS with 40 or 80 tracks, one side or two; in
+  any container;
 - validate a disk and say what every sector holds (`validate()` reports
   what would lose data; `validate_strict()` reports every irregularity,
   with copy-protected disks and the usual oddities of real disks graded
@@ -87,7 +87,7 @@ sector access only.
 
 Not covered: FLEX, HFE and the GIMIX native formats, single-density SDF
 tracks (no sample has one), writing
-double-sided or 80-track RS-DOS and DragonDOS disks (they can be read),
+double-sided or 80-track RS-DOS disks (they can be read),
 OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
 OS-9 Level 2 allocation (disks from them are read and checked, but writes
 follow what OS-9 Level 1 does).

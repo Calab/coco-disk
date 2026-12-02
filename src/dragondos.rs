@@ -339,22 +339,29 @@ pub(crate) fn format(image: &mut DiskImage) -> Result<()> {
     image.fill(0xE5);
     let dir = DIR_TRACK * spt;
     let backup = dir - BACKUP_TRACKS_BACK * spt;
-    let mut map = [0u8; SECTOR];
-    for lsn in 0..total {
+    // The bitmap: one sector for each 1,440 sectors, in its first 180 bytes.
+    let mut maps = [[0u8; SECTOR]; 2];
+    for lsn in 0..total.min(2 * BITMAP_LSNS) {
         let reserved = (dir..dir + TRACK_SECTORS).contains(&lsn)
             || (backup..backup + TRACK_SECTORS).contains(&lsn);
         if !reserved {
-            map[(lsn / 8) as usize] |= 1 << (lsn % 8);
+            let at = (lsn % BITMAP_LSNS) as usize;
+            maps[(lsn / BITMAP_LSNS) as usize][at / 8] |= 1 << (at % 8);
         }
     }
-    map[0xFC..].copy_from_slice(&[cylinders as u8, spt as u8, !(cylinders as u8), !(spt as u8)]);
+    maps[0][0xFC..].copy_from_slice(&[
+        cylinders as u8,
+        spt as u8,
+        !(cylinders as u8),
+        !(spt as u8),
+    ]);
     let mut entries = [0u8; SECTOR];
     for i in 0..ENTRIES_PER_SECTOR {
         entries[i * ENTRY] = FLAG_DELETED | FLAG_END | FLAG_CONTINUATION;
     }
     for base in [dir, backup] {
-        image.write_sector_at(base, &map)?;
-        image.write_sector_at(base + 1, &[0; SECTOR])?;
+        image.write_sector_at(base, &maps[0])?;
+        image.write_sector_at(base + 1, &maps[1])?;
         for n in 2..TRACK_SECTORS {
             image.write_sector_at(base + n, &entries)?;
         }

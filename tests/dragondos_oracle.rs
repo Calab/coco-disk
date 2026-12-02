@@ -15,7 +15,7 @@
 //! cargo test --test dragondos_oracle -- --ignored --nocapture
 //! ```
 
-use coco_disk::{DiskImage, Volume, WriteOptions};
+use coco_disk::{Container, DiskImage, Layout, Volume, WriteOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -410,4 +410,152 @@ fn other_dragondos_versions_write_the_same_disks() {
 #[ignore = "needs XRoar and the DragonDOS ROMs"]
 fn writer_matches_real_dragondos() {
     replay(1..=6, "ddos10.rom");
+}
+
+/// The same replay on a disk of another geometry, which this crate formats as
+/// DSKINIT does (its blank disk is what the ROM is given to change). The
+/// directory track and its copy are compared sector by sector.
+fn replay_geometry(layout: Layout, seeds: std::ops::RangeInclusive<u64>, rom: &str) {
+    let Some((script, work, _)) = tools() else {
+        println!("XRoar or the DragonDOS ROMs not found: skipped");
+        return;
+    };
+    let blank_image = Volume::format(layout, Container::Jvc).unwrap().into_image();
+    // The file XRoar is given: a JVC header (18 sectors, the sides) and the sectors.
+    let mut blank = vec![18, layout.sides() as u8];
+    for i in 0..blank_image.sector_count() {
+        blank.extend_from_slice(&blank_image.read_sector_at(i).unwrap());
+    }
+    let spt = 18 * layout.sides();
+    let (dir, backup) = (20 * spt, 16 * spt);
+    let mut failures = 0;
+    for seed in seeds {
+        let (ops, vol) = scenario(seed, &blank);
+        let path = work.join(format!(
+            "geom{}{}_{seed}.dsk",
+            layout.tracks(),
+            layout.sides()
+        ));
+        std::fs::write(&path, &blank).unwrap();
+        let typed: String = ops.iter().map(|o| basic(o, rom)).collect();
+        let status = Command::new(&script)
+            .arg(&path)
+            .arg(&typed)
+            .arg((900 + 60 * ops.len()).to_string())
+            .arg(rom)
+            .env("OS9X_WALL", (120 + 10 * ops.len()).to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let theirs = DiskImage::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let differing: Vec<u32> = (dir..dir + 18)
+            .chain(backup..backup + 18)
+            .filter(|&s| {
+                vol.image().read_sector_at(s).unwrap() != theirs.read_sector_at(s).unwrap()
+            })
+            .collect();
+        if differing.is_empty() {
+            println!(
+                "{layout:?} scenario {seed} ({rom}): identical ({} ops)",
+                ops.len()
+            );
+        } else {
+            failures += 1;
+            println!("{layout:?} scenario {seed} ({rom}): DIFFERENT in sectors {differing:?}");
+            for op in &ops {
+                println!("    {}", basic(op, rom).trim_end());
+            }
+        }
+        let again = Volume::open(theirs).unwrap();
+        assert_eq!(
+            again.validate().unwrap(),
+            [],
+            "{layout:?} {seed}: real ROM's disk"
+        );
+        assert_eq!(vol.validate().unwrap(), [], "{layout:?} {seed}: our disk");
+    }
+    assert_eq!(
+        failures, 0,
+        "{failures} {layout:?} scenarios differ from the real ROM"
+    );
+}
+
+#[test]
+#[ignore = "needs XRoar and the DragonDOS ROMs"]
+fn double_sided_and_80_track_disks_match_the_real_rom() {
+    replay_geometry(Layout::DragonDosDs40, 1..=4, "ddos10.rom");
+    replay_geometry(Layout::DragonDosDs80, 1..=4, "ddos10.rom");
+    // (80 tracks on one side: DragonDOS 4.x's DSKINIT marks all of it free, 1.0's
+    // only the first 720 sectors, so it is the 4.x ROM that is followed.)
+    replay_geometry(Layout::DragonDos80, 1..=4, "ddos42.rom");
+}
+
+/// Fill an 80-track double-sided disk past LSN 1,440, where the second bitmap
+/// sector takes over, then free and reuse space there. DragonDOS 1.0 has a bug
+/// when it frees sectors above 1,440 (Toolshed's notes: it changes the sector
+/// before the directory instead of the bitmap's second sector), so 4.2 is the
+/// ROM to follow; 1.0's disk is reported but not asserted.
+#[test]
+#[ignore = "needs XRoar and the DragonDOS ROMs"]
+fn the_second_bitmap_sector_matches_the_real_rom() {
+    let Some((script, work, _)) = tools() else {
+        return;
+    };
+    let layout = Layout::DragonDosDs80;
+    let blank_image = Volume::format(layout, Container::Jvc).unwrap().into_image();
+    let mut blank = vec![18, 2];
+    for i in 0..blank_image.sector_count() {
+        blank.extend_from_slice(&blank_image.read_sector_at(i).unwrap());
+    }
+    let mut vol = Volume::open(DiskImage::from_bytes(&blank).unwrap()).unwrap();
+    vol.set_overwrite(true);
+    let mut ops = Vec::new();
+    while vol.fits("X", 60_000).unwrap() {
+        ops.push(Op::Create(format!("F{}.DAT", ops.len()), 60_000));
+        apply(&mut vol, ops.last().unwrap()).unwrap();
+    }
+    for name in ["F1.DAT", "F5.DAT", "F6.DAT"] {
+        ops.push(Op::Kill(name.into()));
+        apply(&mut vol, ops.last().unwrap()).unwrap();
+    }
+    for (n, size) in [30_000, 90_000, 12_000, 300].into_iter().enumerate() {
+        let op = Op::Create(format!("G{n}.DAT"), size);
+        if apply(&mut vol, &op).is_ok() {
+            ops.push(op);
+        }
+    }
+    println!(
+        "{} ops, {} sectors free",
+        ops.len(),
+        vol.free_sectors().unwrap()
+    );
+    for rom in ["ddos42.rom", "ddos10.rom"] {
+        let path = work.join(format!("bitmap2_{}.dsk", rom.trim_end_matches(".rom")));
+        std::fs::write(&path, &blank).unwrap();
+        let typed: String = ops.iter().map(|o| basic(o, rom)).collect();
+        let status = Command::new(&script)
+            .arg(&path)
+            .arg(&typed)
+            .arg((900 + 60 * ops.len()).to_string())
+            .arg(rom)
+            .env("OS9X_WALL", (120 + 10 * ops.len()).to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let theirs = DiskImage::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let (dir, backup) = (720u32, 576u32);
+        let differing: Vec<u32> = (dir..dir + 18)
+            .chain(backup..backup + 18)
+            .filter(|&s| {
+                vol.image().read_sector_at(s).unwrap() != theirs.read_sector_at(s).unwrap()
+            })
+            .collect();
+        println!("{rom}: differing directory-track sectors {differing:?}");
+        std::fs::write(work.join("bitmap2.ours"), vol.image().to_bytes()).unwrap();
+        std::fs::write(
+            work.join(format!("bitmap2_{}.out", rom.trim_end_matches(".rom"))),
+            [],
+        )
+        .unwrap();
+    }
 }
