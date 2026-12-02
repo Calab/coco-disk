@@ -874,15 +874,17 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
     if undated > 0 {
         odd(Oddity::InvalidFileDates { files: undated });
     }
-    if Timestamp::new(
-        1900 + u16::from(l.created[0]),
-        l.created[1],
-        l.created[2],
-        l.created[3],
-        l.created[4],
-        0,
-    )
-    .is_err()
+    // (All zeros is no date at all, as for a file.)
+    if l.created != [0; 5]
+        && Timestamp::new(
+            1900 + u16::from(l.created[0]),
+            l.created[1],
+            l.created[2],
+            l.created[3],
+            l.created[4],
+            0,
+        )
+        .is_err()
     {
         odd(Oddity::InvalidDiskDate);
     }

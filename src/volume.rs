@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
 use crate::os9::{self, DirItem, Fd, Os9};
+use crate::os9_format;
 use crate::os9_write;
 use crate::rsdos::{self, GRANULE_BYTES, RsDos};
 use crate::timestamp::Timestamp;
@@ -108,19 +109,72 @@ pub enum Layout {
     /// 40 tracks) rather than a real ROM: files are given granules with the
     /// same search as on 35 tracks, over the larger disk.
     RsDos40,
+    /// OS-9 on 35 tracks of 18 sectors, one side, double density: 630
+    /// sectors. The usual Color Computer OS-9 disk.
+    Os9Ss35,
+    /// OS-9, 40 tracks, one side: 720 sectors.
+    Os9Ss40,
+    /// OS-9, 40 tracks, two sides: 1,440 sectors.
+    Os9Ds40,
+    /// OS-9, 80 tracks, two sides: 2,880 sectors.
+    Os9Ds80,
+    /// An OS-9 hard disk image of this many sectors of 256 bytes (a multiple
+    /// of 18, and no more than 524,280, the most a bitmap with a bit for each
+    /// sector can map). Hard disk images are raw: only [`Container::Raw`]
+    /// can hold one.
+    Os9HardDisk(u32),
 }
 
 impl Layout {
     /// The file system a disk of this layout holds.
     pub fn file_system(self) -> FileSystem {
-        FileSystem::RsDos
+        match self {
+            Layout::RsDos35 | Layout::RsDos40 => FileSystem::RsDos,
+            _ => FileSystem::Os9,
+        }
     }
 
-    /// Tracks on the disk.
+    /// Tracks (cylinders) on the disk; a hard disk image is taken to have
+    /// 18 sectors a track.
     pub fn tracks(self) -> u32 {
         match self {
-            Layout::RsDos35 => 35,
-            Layout::RsDos40 => 40,
+            Layout::RsDos35 | Layout::Os9Ss35 => 35,
+            Layout::RsDos40 | Layout::Os9Ss40 | Layout::Os9Ds40 => 40,
+            Layout::Os9Ds80 => 80,
+            Layout::Os9HardDisk(sectors) => sectors / 18,
+        }
+    }
+
+    /// Sides the disk has.
+    pub fn sides(self) -> u32 {
+        match self {
+            Layout::Os9Ds40 | Layout::Os9Ds80 => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// What to put on a new disk besides the file system itself: see
+/// [`Volume::format_with`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FormatOptions {
+    /// OS-9: the disk's name, up to 32 characters (RS-DOS disks have none).
+    /// [`Volume::format`] uses `NEW`.
+    pub name: Vec<u8>,
+    /// OS-9: the date and time recorded as when the disk was made (the library
+    /// has no clock). `None` leaves them zeros, which OS-9 shows as no date.
+    pub when: Option<Timestamp>,
+    /// OS-9: the 16-bit disk identifier (`DD.DSK`), which the real `format`
+    /// picks at random. 0 to begin with.
+    pub id: u16,
+}
+
+impl FormatOptions {
+    /// An OS-9 disk named `name`.
+    pub fn named(name: impl AsRef<[u8]>) -> Self {
+        Self {
+            name: name.as_ref().to_vec(),
+            ..Self::default()
         }
     }
 }
@@ -503,9 +557,50 @@ impl Volume {
     /// assert_eq!(vol.image().to_bytes().len(), 161_280);
     /// # Ok::<(), coco_disk::Error>(())
     /// ```
+    ///
+    /// An OS-9 layout makes a disk as OS-9's `format` does (named `NEW`; see
+    /// [`Volume::format_with`] to choose): all zeros but the disk's description,
+    /// the allocation bitmap, and the root directory.
     pub fn format(layout: Layout, container: Container) -> Result<Self> {
-        let mut image = DiskImage::new(container, layout.tracks(), 1, 18, 256)?;
-        rsdos::format(&mut image);
+        Self::format_with(layout, container, &FormatOptions::named("NEW"))
+    }
+
+    /// Like [`Volume::format`], with the [`FormatOptions`] an OS-9 disk
+    /// records.
+    ///
+    /// ```
+    /// use coco_disk::{Container, FormatOptions, Layout, Volume};
+    ///
+    /// let vol = Volume::format_with(Layout::Os9Ss35, Container::Raw, &FormatOptions::named("WORK"))?;
+    /// assert_eq!(vol.volume_name().unwrap(), b"WORK");
+    /// assert_eq!(vol.free_sectors()?, 620);
+    /// assert!(vol.list("")?.is_empty());
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn format_with(
+        layout: Layout,
+        container: Container,
+        options: &FormatOptions,
+    ) -> Result<Self> {
+        let hard = matches!(layout, Layout::Os9HardDisk(_));
+        if hard && container != Container::Raw {
+            return Err(Error::NotRepresentable(
+                "an OS-9 hard disk image is a raw file".into(),
+            ));
+        }
+        if let Layout::Os9HardDisk(sectors) = layout
+            && (sectors == 0 || sectors % 18 != 0)
+        {
+            return Err(Error::NotRepresentable(
+                "a hard disk image's sectors are a multiple of 18".into(),
+            ));
+        }
+        let mut image = DiskImage::new(container, layout.tracks(), layout.sides(), 18, 256)?;
+        if layout.file_system() == FileSystem::Os9 {
+            os9_format::format(&mut image, options, hard)?;
+        } else {
+            rsdos::format(&mut image);
+        }
         let vol = Self::open(image)?;
         debug_assert_eq!(vol.file_system(), layout.file_system());
         Ok(vol)

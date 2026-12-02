@@ -359,3 +359,84 @@ fn replay(seeds: std::ops::RangeInclusive<u64>) {
 fn writer_matches_real_os9() {
     replay(1..=6);
 }
+
+/// A disk made by this crate's `format` against one made by OS-9's `format`
+/// (35 tracks, one side, the only kind the Tandy Level 1 descriptors for
+/// `/d1` make). Two things the real `format` chooses itself are masked: the
+/// disk's random identifier (bytes 14-15) and two bytes at the end of the
+/// option area (93-94) that look like uninitialised memory.
+#[test]
+#[ignore = "needs XRoar and the OS-9 oracle disks"]
+fn format_matches_real_os9() {
+    let Some(t) = tools() else {
+        println!("the OS-9 oracle tools aren't there: skipped");
+        return;
+    };
+    std::fs::create_dir_all(&t.work).unwrap();
+    let (d0, d1) = (t.work.join("fmt_0.dsk"), t.work.join("fmt_1.dsk"));
+    std::fs::write(&d0, &t.base).unwrap();
+    // A JVC file (18 sectors, one side) for the second drive, all zeros.
+    let mut blank = vec![18, 1];
+    blank.extend(vec![0; 35 * 18 * 256]);
+    std::fs::write(&d1, blank).unwrap();
+    let toolshed = |args: &[&str]| {
+        let s = Command::new(&t.os9).args(args).output().unwrap();
+        assert!(
+            s.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&s.stderr)
+        );
+    };
+    let (answers, startup) = (t.work.join("yes"), t.work.join("fmt.startup"));
+    std::fs::write(&answers, "y\ny\ny\ny\n").unwrap();
+    std::fs::write(&startup, "format /d1 R \"TESTA\" <yes\n").unwrap();
+    toolshed(&[
+        "copy",
+        answers.to_str().unwrap(),
+        &format!("{},yes", d0.display()),
+    ]);
+    toolshed(&[
+        "copy",
+        "-l",
+        "-r",
+        startup.to_str().unwrap(),
+        &format!("{},startup", d0.display()),
+    ]);
+    assert!(
+        Command::new(&t.script)
+            .arg(&d0)
+            .arg(&d1)
+            .arg("900")
+            .status()
+            .unwrap()
+            .success()
+    );
+    // XRoar has made the disk two-sided (a header of 18 sectors, 2 sides) and
+    // formatted the second side too: take side 0 of each cylinder.
+    let file = std::fs::read(&d1).unwrap();
+    assert_eq!(&file[..2], &[18, 2], "XRoar's idea of the disk");
+    let real: Vec<u8> = (0..35)
+        .flat_map(|c| file[2 + c * 2 * 4608..2 + c * 2 * 4608 + 4608].to_vec())
+        .collect();
+    let ours = Volume::format_with(
+        coco_disk::Layout::Os9Ss35,
+        coco_disk::Container::Raw,
+        &coco_disk::FormatOptions {
+            name: b"TESTA".to_vec(),
+            when: Some(coco_disk::Timestamp::new(2002, 8, 1, 0, 0, 0).unwrap()),
+            id: 0,
+        },
+    )
+    .unwrap()
+    .image()
+    .to_bytes();
+    assert_eq!(ours.len(), real.len());
+    let differing: Vec<usize> = (0..ours.len())
+        .filter(|&i| ours[i] != real[i] && !matches!(i, 14 | 15 | 93 | 94))
+        .collect();
+    assert_eq!(
+        differing,
+        Vec::<usize>::new(),
+        "bytes that differ from the real format"
+    );
+}

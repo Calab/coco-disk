@@ -180,6 +180,41 @@
 //! bytes used in the last sector. Two files can have the same name; Disk
 //! BASIC finds the first.
 //!
+//! ## What OS-9's `format` makes
+//! The real Tandy Level 1 `format` (`format /d1 R "name"`, answers piped
+//! in) was run in XRoar on a 35-track single-sided disk, and this crate's
+//! `Volume::format` made the same disk byte for byte, but for the two bytes
+//! of `DD.DSK` (the disk's random identifier, which `FormatOptions::id` sets)
+//! and two bytes (93 and 94) at the end of the option area, which hold
+//! whatever was in the formatter's memory and are zeros here.
+//!
+//! * **Every sector is zero** but four: LSN 0, the bitmap (LSN 1), the root
+//!   directory's descriptor (LSN 2) and the first sector of the root
+//!   directory (LSN 3; the root's other six sectors are zero). The boot track
+//!   (cylinder 34) is *not* set aside by `format`: on the sampled disks that
+//!   comes from the tool that installs a boot (`os9gen`).
+//! * **LSN 0**: `DD.TOT` the sectors, `DD.TKS` and `DD.SPT` the sectors a
+//!   track (18), `DD.MAP` the bitmap's bytes (the sectors divided by 8, rounded
+//!   up), `DD.BIT` 1 (a sector to a cluster), `DD.DIR` the root descriptor's
+//!   sector (1 + the bitmap's sectors), `DD.ATT` `$FF`, `DD.FMT` 2 (double
+//!   density) plus 1 for two sides plus 4 for more than 40 tracks, `DD.DAT`
+//!   the date, `DD.NAM` the name (last character with the top bit set), and
+//!   at offset 63 a copy of the device's options: drive 1, step rate 1,
+//!   type `$20`, density 1, the cylinders, the sides, verify 1, the sectors a
+//!   track twice, interleave 3 and segment allocation size 8.
+//! * **The bitmap** has a bit set for every sector in use (LSN 0, the bitmap,
+//!   the descriptor and the root directory's sectors), and every bit past the
+//!   end of the disk, up to the end of the bitmap's last sector, set too.
+//! * **The root directory** has a descriptor with attributes `$BF`
+//!   (`d-ewrewr`), a link count of 2, a size of 64 bytes (`..` and `.`, both
+//!   the root) and 7 sectors in one segment (8 on the hard disk image
+//!   sampled). The date is that of the disk, and the creation date is zero.
+//!
+//! Layouts other than 35 tracks, one side were not made by the real `format`
+//! (the Level 1 disk has no descriptor for them): they follow the same rules,
+//! agree with the sampled disks (floppy and hard disk) of those sizes, and
+//! read and take files through Toolshed.
+//!
 //! ## Telling it from other disks
 //! Nothing marks an RS-DOS disk, so [`crate::Volume::open`] has to decide
 //! from what is on track 17. OS-9 and DragonDOS are tested for first, then

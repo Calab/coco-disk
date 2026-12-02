@@ -5,9 +5,13 @@
 //! cargo run --example add -- GAMES.DSK GAME.BIN game.bin
 //! cargo run --example add -- GAMES.DSK NOTES notes.txt text
 //! cargo run --example add -- GAMES.DSK SCORES.DAT scores.txt data ascii
+//! cargo run --example add -- WORK.DSK SUB/notes notes.txt   # an OS-9 disk
 //! ```
 //!
-//! A directory entry records what the file is: a BASIC program, data, a
+//! On an OS-9 disk the name is a path (the directory must exist) and
+//! needs no file type: OS-9 doesn't keep one.
+//!
+//! On an RS-DOS disk a directory entry records what the file is: a BASIC program, data, a
 //! machine-language program or editor text, and whether it is ASCII or
 //! binary. Leave them out and they come from the name's extension (`.BAS`,
 //! `.DAT`, `.BIN`, `.TXT`). Give them as `basic`, `data`, `code` or `text`,
@@ -15,7 +19,7 @@
 //! text to ASCII). The disk is changed in memory, then saved. Keep a
 //! backup of any disk you care about.
 
-use coco_disk::{DiskImage, FileType, Volume, WriteOptions};
+use coco_disk::{DiskImage, FileSystem, FileType, Volume, WriteOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +33,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut vol = Volume::open(DiskImage::from_bytes(&std::fs::read(image_path)?)?)?;
     let data = std::fs::read(file_path)?;
+
+    // Refused (with a plain-English error) if the name is bad, the file
+    // exists already, or the disk is full. Nothing changes if it is refused.
+    if vol.file_system() == FileSystem::Os9 {
+        vol.write(name, &data, &WriteOptions::new())?;
+        return save(&vol, image_path, data.len());
+    }
 
     let kind = match args.get(3).map(|k| k.to_ascii_lowercase()) {
         Some(kind) => kind,
@@ -60,21 +71,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => {}
     }
 
-    // Refused (with a plain-English error) if the name is bad, the file
-    // exists already, or the disk is full. A refused write changes
-    // nothing: every change is all or nothing.
     // To replace an existing file, call `vol.set_overwrite(true)` first.
     vol.write(name, &data, &WriteOptions::rsdos(file_type, ascii))?;
+    save(&vol, image_path, data.len())
+}
 
-    // Save: write the new image beside the old one, then swap it in, so
-    // a crash part-way can't leave a half-written disk.
+/// Save: write the new image beside the old one, then swap it in, so
+/// a crash part-way can't leave a half-written disk.
+fn save(vol: &Volume, image_path: &str, added: usize) -> Result<(), Box<dyn std::error::Error>> {
     let temp = format!("{image_path}.tmp");
     std::fs::write(&temp, vol.image().to_bytes())?;
     std::fs::rename(&temp, image_path)?;
 
     println!(
-        "Added {} bytes to {image_path}; {} bytes free.",
-        data.len(),
+        "Added {added} bytes to {image_path}; {} bytes free.",
         vol.free_bytes()?
     );
     Ok(())
