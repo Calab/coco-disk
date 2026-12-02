@@ -103,6 +103,22 @@
 //! wrong CRC on purpose. (XRoar can't write to some protected disks, such as
 //! `MAKZANTH` and `wild1` in the sample set, even unmodified.)
 //!
+//! **Making a disk.** [`crate::DiskImage::new`] with `Container::Dmk` (and
+//! so [`crate::Volume::format`]) formats every track as Disk BASIC's DSKINI
+//! does, which was found by having the real ROM format an empty DMK file
+//! in XRoar, and is reproduced byte for byte: track records of 6,400 bytes,
+//! each a pointer table and then `$4E` × 32; and for each sector `$00` × 8,
+//! `$A1` × 3, the ID field (`$FE`, cylinder, side, sector, size code, CRC),
+//! `$4E` × 22, `$00` × 12, `$A1` × 3, `$FB`, the data, its CRC and `$4E` × 24
+//! (338 bytes for 256 of data); the rest of the track `$4E`. The 18
+//! sectors are laid down interleaved by 11 (1, 12, 5, 16, 9, 2, 13, …),
+//! the same on every track and side. The header is `00`, the tracks, `00 19`
+//! and `10` for one side (else `00`). Other sector counts and sizes (128
+//! to 1,024 bytes, as many as fit in the track: 18 of 256, 10 of 512) use
+//! the same gaps in order, which no real machine was asked about. The data
+//! of a new disk is zeros, or `$FF` once formatted by [`crate::Volume::format`],
+//! as DSKINI leaves it.
+//!
 //! # RS-DOS (Disk BASIC)
 //!
 //! A disk is 35 or 40 tracks (or more) of 18 sectors of 256 bytes, read

@@ -7,9 +7,11 @@
 //!
 //! The kind of file comes from its extension: `.dsk` is a plain image of
 //! sectors (what nearly every emulator reads), `.jvc` has a JVC header
-//! (which a standard disk doesn't need, so it comes out the same), and
-//! `.vdk` is the Dragon's format. The disk is formatted as Disk BASIC's
-//! DSKINI does it.
+//! (which a standard disk doesn't need, so it comes out the same), `.vdk`
+//! is the Dragon's format, and `.dmk` records every track as a controller
+//! sees it (what XRoar makes when it formats a new disk). The disk is
+//! formatted as Disk BASIC's DSKINI does it: a `.dmk` is byte for byte what
+//! the real DSKINI writes.
 
 use coco_disk::{Container, Layout, Volume};
 
@@ -29,7 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("dsk") => Container::Raw,
         Some("jvc") => Container::Jvc,
         Some("vdk") => Container::Vdk,
-        _ => return Err("the file name must end in .dsk, .jvc or .vdk".into()),
+        Some("dmk") => Container::Dmk,
+        _ => return Err("the file name must end in .dsk, .jvc, .vdk or .dmk".into()),
     };
     let layout = match args.get(1).map(String::as_str) {
         None | Some("35") => Layout::RsDos35,

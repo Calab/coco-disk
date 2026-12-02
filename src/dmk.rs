@@ -180,6 +180,118 @@ impl Dmk {
     }
 }
 
+/// The length of a track record DSKINI (and XRoar) make for a standard
+/// double-density disk.
+pub(crate) const DEFAULT_TRACK_LEN: usize = 6400;
+/// Bytes of gap before a track's first sector, and after each sector's ID
+/// field and data, as Disk BASIC's DSKINI formats a track.
+const GAP_START: usize = 32;
+const GAP_ID_SYNC: usize = 8;
+const GAP_AFTER_ID: usize = 22;
+const GAP_DATA_SYNC: usize = 12;
+const GAP_AFTER_DATA: usize = 24;
+/// Bytes one sector takes on a track, besides its data.
+const SECTOR_OVERHEAD: usize =
+    GAP_ID_SYNC + 3 + 1 + 4 + 2 + GAP_AFTER_ID + GAP_DATA_SYNC + 3 + 1 + 2 + GAP_AFTER_DATA;
+
+/// How many sectors of `size` bytes a track record of `track_len` bytes
+/// holds when laid out by [`format_track`].
+pub(crate) fn capacity(track_len: usize, size: usize) -> usize {
+    ((track_len - TRACK_HEADER_LEN).saturating_sub(GAP_START) / (size + SECTOR_OVERHEAD))
+        .min(MAX_IDAMS)
+}
+
+/// The sector numbers of a track in the order they are laid down. Disk
+/// BASIC's DSKINI interleaves 18 sectors by 11 (1, 12, 5, 16, 9, 2 ...,
+/// found by formatting a disk in XRoar); other counts are laid down in
+/// order.
+pub(crate) fn sector_order(spt: u32) -> Vec<u8> {
+    let step = if spt == 18 { 11 } else { 1 };
+    (0..spt).map(|k| ((k * step) % spt + 1) as u8).collect()
+}
+
+/// A track record formatted as DSKINI does a double-density track: a table
+/// of sector pointers, then the track as a controller records it. Every
+/// sector's data is `fill`. `size` is 128, 256, 512 or 1,024.
+pub(crate) fn format_track(
+    len: usize,
+    cylinder: u8,
+    side: u8,
+    spt: u32,
+    size: usize,
+    fill: u8,
+) -> Vec<u8> {
+    let size_code = (size / 128).trailing_zeros() as u8;
+    let mut body: Vec<u8> = Vec::with_capacity(len);
+    let mut pointers = Vec::new();
+    body.extend(std::iter::repeat_n(0x4E, GAP_START));
+    for id in sector_order(spt) {
+        body.extend(std::iter::repeat_n(0x00, GAP_ID_SYNC));
+        body.extend([0xA1; 3]);
+        pointers.push(POINTER_DOUBLE_DENSITY | (TRACK_HEADER_LEN + body.len()) as u16);
+        let mut id_field = vec![0xFE, cylinder, side, id, size_code];
+        let crc = crc16(CRC_INIT_DD, &id_field);
+        id_field.extend(crc.to_be_bytes());
+        body.extend(id_field);
+        body.extend(std::iter::repeat_n(0x4E, GAP_AFTER_ID));
+        body.extend(std::iter::repeat_n(0x00, GAP_DATA_SYNC));
+        body.extend([0xA1; 3]);
+        let mut data = vec![0xFB];
+        data.extend(std::iter::repeat_n(fill, size));
+        let crc = crc16(CRC_INIT_DD, &data);
+        data.extend(crc.to_be_bytes());
+        body.extend(data);
+        body.extend(std::iter::repeat_n(0x4E, GAP_AFTER_DATA));
+    }
+    let mut record = vec![0; TRACK_HEADER_LEN];
+    for (i, p) in pointers.iter().enumerate() {
+        record[2 * i..2 * i + 2].copy_from_slice(&p.to_le_bytes());
+    }
+    record.extend(body);
+    record.resize(len, 0x4E);
+    record
+}
+
+/// A new DMK file: the header, then every track formatted by
+/// [`format_track`].
+pub(crate) fn format_file(
+    cylinders: u32,
+    sides: u32,
+    spt: u32,
+    size: usize,
+    fill: u8,
+) -> Result<Vec<u8>> {
+    let len = DEFAULT_TRACK_LEN;
+    if cylinders == 0 || cylinders > 255 {
+        return Err(Error::NotRepresentable(format!(
+            "{cylinders} tracks (a DMK file has 1 to 255)"
+        )));
+    }
+    if !matches!(size, 128 | 256 | 512 | 1024) || spt == 0 || spt as usize > capacity(len, size) {
+        return Err(Error::NotRepresentable(format!(
+            "{spt} sectors of {size} bytes on a track of {len} bytes (at most {} fit)",
+            capacity(len, size)
+        )));
+    }
+    let mut out = vec![0; HEADER_LEN];
+    out[1] = cylinders as u8;
+    out[2..4].copy_from_slice(&(len as u16).to_le_bytes());
+    out[4] = if sides == 1 { FLAG_SINGLE_SIDED } else { 0 };
+    for cylinder in 0..cylinders {
+        for side in 0..sides {
+            out.extend(format_track(
+                len,
+                cylinder as u8,
+                side as u8,
+                spt,
+                size,
+                fill,
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// A sector's data: borrowed from the records where it is stored as it is,
 /// copied out of single density's doubled bytes.
 pub(crate) fn read<'a>(records: &'a [u8], sector: &DmkSector) -> Cow<'a, [u8]> {
@@ -544,5 +656,65 @@ pub(crate) mod tests {
         assert_eq!(dmk.records[0].len(), 16);
         assert!(dmk.find(0, 0, 1).is_none() && dmk.find(0, 0, 2).is_none());
         assert!(dmk.find(0, 0, 3).is_some());
+    }
+
+    /// Tracks 0 and 34 as the real Disk BASIC 1.1 DSKINI formatted them, in
+    /// XRoar (see private/tools/dmkscan.py): the formatter reproduces them
+    /// byte for byte, interleave and all.
+    #[test]
+    fn format_track_matches_the_real_dskini() {
+        let real0 = include_bytes!("testdata/dskini-track0.bin");
+        let real34 = include_bytes!("testdata/dskini-track34.bin");
+        assert_eq!(format_track(6400, 0, 0, 18, 256, 0xFF), real0);
+        assert_eq!(format_track(6400, 34, 0, 18, 256, 0xFF), real34);
+        // And what it says about them: the first sectors in order.
+        let ids: Vec<u8> = sector_order(18);
+        assert_eq!(ids[..6], [1, 12, 5, 16, 9, 2]);
+        assert_eq!(ids.len(), 18);
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(sorted, (1..=18).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn formatted_files_have_the_sectors_they_say() {
+        for (spt, size) in [(18, 256), (10, 512), (5, 1024), (26, 128), (1, 256)] {
+            let bytes = format_file(3, 2, spt, size, 0x5A).unwrap();
+            assert!(looks_like_dmk(&bytes), "{spt}x{size}");
+            assert_eq!(bytes.len(), HEADER_LEN + 3 * 2 * 6400);
+            let dmk = Dmk::parse(&bytes[..HEADER_LEN], &bytes[HEADER_LEN..]).unwrap();
+            assert_eq!((dmk.tracks, dmk.sides), (3, 2));
+            assert_eq!(
+                (dmk.size, dmk.spt, dmk.first),
+                (size, spt, 1),
+                "{spt}x{size}"
+            );
+            for cylinder in 0..3 {
+                for side in 0..2 {
+                    for id in 1..=spt {
+                        let s = dmk.find(cylinder, side, id).unwrap();
+                        assert!(s.id_crc_ok && s.data_crc_ok && s.double_density && !s.deleted);
+                        assert_eq!((s.size, u32::from(s.id_side)), (size, side));
+                        assert!(read(&bytes[HEADER_LEN..], s).iter().all(|&b| b == 0x5A));
+                    }
+                }
+            }
+        }
+        // Too many sectors for the track, or sizes and tracks that can't be.
+        for (cyl, spt, size) in [
+            (3, 19, 256),
+            (3, 11, 512),
+            (3, 18, 300),
+            (0, 18, 256),
+            (256, 18, 256),
+            (3, 0, 256),
+        ] {
+            assert!(
+                format_file(cyl, 1, spt, size, 0).is_err(),
+                "{cyl} {spt} {size}"
+            );
+        }
+        assert_eq!(capacity(6400, 256), 18);
+        assert_eq!(capacity(6400, 512), 10);
     }
 }

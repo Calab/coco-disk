@@ -102,8 +102,10 @@ pub struct DiskImage {
 impl DiskImage {
     /// A blank disk: every sector filled with zeros.
     ///
-    /// `sector_size` is 128, 256, 512 or 1024 for a JVC file; raw and VDK
-    /// files only hold 256. A raw file doesn't record sides or sectors per
+    /// `sector_size` is 128, 256, 512 or 1024 for a JVC or DMK file; raw and
+    /// VDK files only hold 256. A DMK file is formatted as Disk BASIC's
+    /// DSKINI formats a track (see [`crate::formats`]), with room for 18
+    /// sectors of 256 bytes or 10 of 512, and up to 255 tracks. A raw file doesn't record sides or sectors per
     /// track, and a JVC file with the usual 18 sectors and one side has no
     /// header, so it is stored the same as a raw one.
     pub fn new(
@@ -125,7 +127,9 @@ impl DiskImage {
         }
         let header = match container {
             Container::Dmk => {
-                return Err(Error::Unsupported("making new DMK images (not yet)".into()));
+                // Formatted as DSKINI does it, every sector zeros.
+                let bytes = dmk::format_file(cylinders, sides, sectors_per_track, sector_size, 0)?;
+                return Self::from_dmk(&bytes);
             }
             Container::Raw | Container::Vdk if sector_size != 256 => {
                 return Err(Error::NotRepresentable(format!(

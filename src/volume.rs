@@ -735,6 +735,8 @@ mod tests {
             (Layout::RsDos40, Container::Raw, 184_320, 78),
             (Layout::RsDos35, Container::Jvc, 161_280, 68),
             (Layout::RsDos35, Container::Vdk, 12 + 161_280, 68),
+            (Layout::RsDos35, Container::Dmk, 16 + 35 * 6400, 68),
+            (Layout::RsDos40, Container::Dmk, 16 + 40 * 6400, 78),
         ] {
             let mut vol = Volume::format(layout, container).unwrap();
             assert_eq!(vol.image().to_bytes().len(), bytes);

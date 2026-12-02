@@ -170,32 +170,43 @@ fn tools() -> Option<(PathBuf, PathBuf)> {
     (script.exists() && rom.exists()).then_some((script, root.join("private/tmp/xroar-test")))
 }
 
-#[test]
-#[ignore = "needs XRoar and the Disk BASIC ROM"]
-fn writer_matches_real_disk_basic() {
+/// Every sector of an image, in order, as one run of bytes: what a raw
+/// image is, and a way to compare images stored differently (XRoar writes
+/// a DMK file's tracks afresh, so its gaps needn't match ours).
+fn flat(bytes: &[u8]) -> Vec<u8> {
+    let image = DiskImage::from_bytes(bytes).unwrap();
+    (0..image.sector_count())
+        .flat_map(|i| image.read_sector_at(i).unwrap().into_owned())
+        .collect()
+}
+
+/// Replay random scenarios on a freshly formatted disk of this container,
+/// in this crate and in the real Disk BASIC (XRoar picks the disk format
+/// from the extension, so `ext` matters), and compare the sectors.
+fn replay(container: Container, ext: &str, seeds: std::ops::RangeInclusive<u64>) {
     let Some((script, work)) = tools() else {
         println!("XRoar or its ROMs not found: skipped");
         return;
     };
     std::fs::create_dir_all(&work).unwrap();
     let mut failures = 0;
-    for seed in 1..=16 {
+    for seed in seeds {
         let ops = scenario(seed);
-        let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
+        let mut vol = Volume::format(Layout::RsDos35, container).unwrap();
         let blank = vol.image().to_bytes();
         // The unused tails of every file written, even if killed since; but
         // not bytes a later file has used for its data.
-        let mut ignore = vec![false; blank.len()];
+        let mut ignore = vec![false; flat(&blank).len()];
         for op in &ops {
             apply(&mut vol, op);
-            let (tails, data) = file_regions(&vol.image().to_bytes());
+            let (tails, data) = file_regions(&flat(&vol.image().to_bytes()));
             for i in 0..ignore.len() {
                 ignore[i] = (ignore[i] || tails[i]) && !data[i];
             }
         }
-        let ours = vol.image().to_bytes();
+        let ours = flat(&vol.image().to_bytes());
 
-        let path = work.join(format!("scenario{seed}.dsk"));
+        let path = work.join(format!("scenario{seed}.{ext}"));
         std::fs::write(&path, &blank).unwrap();
         let typed: String = ops.iter().map(basic).collect();
         let status = Command::new(&script)
@@ -205,7 +216,8 @@ fn writer_matches_real_disk_basic() {
             .status()
             .unwrap();
         assert!(status.success());
-        let theirs = std::fs::read(&path).unwrap();
+        let theirs_file = std::fs::read(&path).unwrap();
+        let theirs = flat(&theirs_file);
         assert_eq!(theirs.len(), ours.len());
         let differing: Vec<usize> = (0..ours.len())
             .filter(|&i| ours[i] != theirs[i] && !ignore[i])
@@ -214,15 +226,18 @@ fn writer_matches_real_disk_basic() {
             .into_iter()
             .collect();
         if differing.is_empty() {
-            println!("scenario {seed}: identical ({} ops)", ops.len());
+            println!(
+                "{container:?} scenario {seed}: identical ({} ops)",
+                ops.len()
+            );
         } else {
             failures += 1;
-            println!("scenario {seed}: DIFFERENT in sectors {differing:?}");
+            println!("{container:?} scenario {seed}: DIFFERENT in sectors {differing:?}");
             println!("  ops: {ops:?}");
             std::fs::write(work.join(format!("scenario{seed}.ours")), &ours).unwrap();
         }
         // The disk should read back through the library too.
-        let again = Volume::open(DiskImage::from_bytes(&theirs).unwrap()).unwrap();
+        let again = Volume::open(DiskImage::from_bytes(&theirs_file).unwrap()).unwrap();
         assert!(again.list("").is_ok());
         // What the real machine wrote is sound, as far as validate can tell,
         // and so is what this crate wrote.
@@ -234,6 +249,62 @@ fn writer_matches_real_disk_basic() {
         assert_eq!(vol.validate().unwrap(), [], "scenario {seed}: our disk");
     }
     assert_eq!(failures, 0, "{failures} scenarios differ from the real ROM");
+}
+
+#[test]
+#[ignore = "needs XRoar and the Disk BASIC ROM"]
+fn writer_matches_real_disk_basic() {
+    replay(Container::Raw, "dsk", 1..=16);
+}
+
+/// The same on DMK disks: the real ROM reads and writes the DMK file this
+/// crate made, through XRoar's disk controller (which checks every CRC).
+#[test]
+#[ignore = "needs XRoar and the Disk BASIC ROM"]
+fn writer_matches_real_disk_basic_on_dmk() {
+    replay(Container::Dmk, "dmk", 1..=8);
+}
+
+/// A DMK disk made by this crate is, byte for byte, the file the real
+/// DSKINI makes when it formats an empty DMK file.
+#[test]
+#[ignore = "needs XRoar and the Disk BASIC ROM"]
+fn dmk_format_matches_real_dskini() {
+    let Some((script, work)) = tools() else {
+        println!("XRoar or its ROMs not found: skipped");
+        return;
+    };
+    std::fs::create_dir_all(&work).unwrap();
+    for (layout, tracks) in [(Layout::RsDos35, 35usize), (Layout::RsDos40, 40)] {
+        // An unformatted DMK file: header, then tracks with nothing recorded.
+        let mut empty = vec![0, tracks as u8, 0x00, 0x19, 0x10];
+        empty.resize(16 + tracks * 6400, 0);
+        let path = work.join(format!("dskini{tracks}.dmk"));
+        std::fs::write(&path, &empty).unwrap();
+        let status = Command::new(&script)
+            .arg(&path)
+            .arg("DSKINI0\r")
+            .arg("900")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let real = std::fs::read(&path).unwrap();
+        let ours = Volume::format(layout, Container::Dmk)
+            .unwrap()
+            .image()
+            .to_bytes();
+        // (DSKINI formats the 35 tracks of a standard disk and no more.)
+        let formatted = 16 + 35 * 6400;
+        assert_eq!(real.len(), ours.len(), "{tracks} tracks");
+        assert!(
+            real[..formatted] == ours[..formatted],
+            "{tracks} tracks: first 35 differ"
+        );
+        println!(
+            "{tracks}-track DMK: the 35 tracks DSKINI formats are identical ({} bytes)",
+            formatted
+        );
+    }
 }
 
 /// The scenarios the real-ROM test runs cover every kind of change, and
