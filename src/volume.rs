@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use crate::check::{self, Problem, SectorUse};
 use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
@@ -233,7 +234,9 @@ pub struct Volume {
 impl Volume {
     /// Which file system, if any, `image` holds. [`Volume::open`] takes
     /// the image, so ask this first if you want to keep the image when
-    /// it isn't one this crate can read.
+    /// it isn't one this crate can read. For RS-DOS, which has no signature,
+    /// this is a judgement that accepts damaged disks: see
+    /// [`crate::formats`].
     pub fn detect(image: &DiskImage) -> Option<FileSystem> {
         Self::detect_with_granules(image).map(|(fs, _)| fs)
     }
@@ -251,7 +254,9 @@ impl Volume {
     }
 
     /// Open the file system on `image`. When [`Volume::detect`] finds
-    /// none, the volume is [`FileSystem::Raw`]. On a raw disk, or one
+    /// none, the volume is [`FileSystem::Raw`]. RS-DOS has no signature, so
+    /// detection is a judgement, deliberately generous so that damaged and
+    /// copy-protected disks open (see [`crate::formats`] for the rules). On a raw disk, or one
     /// of a file system that is recognised but not supported yet, the
     /// file calls give [`Error::Unsupported`] ([`Volume::features`] says
     /// which).
@@ -425,6 +430,51 @@ impl Volume {
         Ok(data[start..end].to_vec())
     }
 
+    /// What every sector of the image is used for, in the order the image
+    /// stores them (see [`DiskImage::sector_at`]): the FAT, the directory,
+    /// the granules of each file, free and lost granules, and what isn't
+    /// part of the file system. Fails if the disk has no RS-DOS on it.
+    ///
+    /// ```
+    /// use coco_disk::{Container, FileType, Layout, SectorUse, Volume};
+    ///
+    /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
+    /// vol.write("HI.TXT", FileType::Text, true, b"hello")?;
+    /// let map = vol.sector_map()?;
+    /// let at = |track: usize, sector: usize| track * 18 + sector - 1;
+    /// assert_eq!(map[at(17, 2)], SectorUse::System); // the FAT
+    /// assert_eq!(map[at(17, 3)], SectorUse::Directory(vec![]));
+    /// assert_eq!(map[at(16, 1)], SectorUse::File(b"HI.TXT".to_vec())); // granule 32
+    /// assert_eq!(map[at(0, 1)], SectorUse::Free);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn sector_map(&self) -> Result<Vec<SectorUse>> {
+        self.rsdos()?;
+        Ok(check::rsdos(&self.image, self.granules)?.0)
+    }
+
+    /// Check the whole disk, changing nothing: every file's granules can
+    /// be followed to a proper end, no granule belongs to two files or is
+    /// marked free while a file uses it, no granule is marked in use that
+    /// nothing uses, and no two files share a name. An empty list means the
+    /// disk is sound. Fails only if the disk has no RS-DOS on it.
+    ///
+    /// ```
+    /// use coco_disk::{Container, FileType, Layout, Volume};
+    ///
+    /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
+    /// vol.write("HI.TXT", FileType::Text, true, b"hello")?;
+    /// for problem in vol.validate()? {
+    ///     println!("{problem}"); // e.g. "granule 12 is marked free but belongs to file HI.TXT"
+    /// }
+    /// assert!(vol.validate()?.is_empty());
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn validate(&self) -> Result<Vec<Problem>> {
+        self.rsdos()?;
+        Ok(check::rsdos(&self.image, self.granules)?.1)
+    }
+
     // -- Changing files --------------------------------------------------
 
     /// The granules files can be written to, if they can: one side, and no
@@ -545,7 +595,7 @@ impl Volume {
     /// uses is *not* freed. That only happens on a damaged disk (see
     /// [`DirEntry::damaged`]), where the real KILL would free it and leave
     /// the other file pointing at free space. Here the granule stays in use
-    /// (which `validate` will report once the file that claims it
+    /// (which [`Volume::validate`] will report once the file that claims it
     /// is deleted too), so nothing is lost but a little space.
     pub fn delete(&mut self, path: impl AsRef<[u8]>) -> Result<()> {
         let (granules, _) = self.writable()?;

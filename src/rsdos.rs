@@ -11,19 +11,19 @@ use crate::names;
 
 /// The directory track, with the FAT and directory on it.
 pub(crate) const DIR_TRACK: u32 = 17;
-const FAT_SECTOR: u32 = 2;
-const FIRST_DIR_SECTOR: u32 = 3;
-const DIR_SECTORS: u32 = 9;
+pub(crate) const FAT_SECTOR: u32 = 2;
+pub(crate) const FIRST_DIR_SECTOR: u32 = 3;
+pub(crate) const DIR_SECTORS: u32 = 9;
 const ENTRY_LEN: usize = 32;
 const ENTRIES_PER_SECTOR: usize = 256 / ENTRY_LEN;
 /// Entries the directory holds.
 pub(crate) const MAX_ENTRIES: usize = DIR_SECTORS as usize * ENTRIES_PER_SECTOR;
 /// Sectors a granule holds.
-const GRANULE_SECTORS: usize = 9;
+pub(crate) const GRANULE_SECTORS: usize = 9;
 /// Bytes a granule holds.
 pub(crate) const GRANULE_BYTES: usize = GRANULE_SECTORS * 256;
 /// Sectors on a track.
-const TRACK_SECTORS: u32 = 18;
+pub(crate) const TRACK_SECTORS: u32 = 18;
 /// A FAT byte at or above this ends a file's chain.
 const FAT_LAST: u8 = 0xC0;
 /// The highest FAT byte that ends a chain: `$C0` plus up to 9 sectors.
@@ -70,6 +70,39 @@ impl Entry {
     }
 }
 
+/// Why a file's granules can't be trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// A granule number the disk doesn't have.
+    OffDisk(u8),
+    /// The chain goes round in a loop.
+    Loop,
+    /// The chain reaches a granule the FAT says is free.
+    Free(u8),
+    /// A FAT byte that is no granule number and no end of chain (granule,
+    /// byte).
+    BadFat(u8, u8),
+    /// More than 9 sectors in the last granule.
+    LastSectors(usize),
+    /// A last sector holding more than 256 bytes, or bytes in no sector.
+    LastBytes(u16),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::OffDisk(g) => write!(f, "granule {g} is off the disk"),
+            Fault::Loop => write!(f, "the granules loop"),
+            Fault::Free(g) => write!(f, "granule {g} is marked free"),
+            Fault::BadFat(g, b) => {
+                write!(f, "granule {g} has FAT byte ${b:02X}, which is not valid")
+            }
+            Fault::LastSectors(n) => write!(f, "{n} sectors in a last granule"),
+            Fault::LastBytes(n) => write!(f, "{n} bytes in the last sector"),
+        }
+    }
+}
+
 /// The granules of one file, from the FAT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chain {
@@ -80,7 +113,7 @@ pub(crate) struct Chain {
     /// Why the chain can't be trusted, if it can't: it ends off the disk,
     /// loops, or runs into a free granule. `granules` is what could be
     /// followed.
-    pub fault: Option<String>,
+    pub fault: Option<Fault>,
 }
 
 /// Where a file's data lies and how long it is.
@@ -114,6 +147,24 @@ impl<'a> RsDos<'a> {
             granules,
             fat,
         })
+    }
+
+    /// The FAT sector.
+    pub fn fat(&self) -> &[u8; 256] {
+        &self.fat
+    }
+
+    /// The granules the FAT table has: the count found when the disk was
+    /// opened, less any zeros at the end of a table longer than the 68 of a
+    /// standard disk. (Disk BASIC writes the FAT back as the 68 granules of
+    /// a 35-track disk followed by zeros, whatever the disk, so on a longer
+    /// disk those zeros are padding, not granules in use.)
+    pub fn table_granules(&self) -> u32 {
+        let mut g = self.granules;
+        while g > 68 && self.fat[g as usize - 1] == 0 {
+            g -= 1;
+        }
+        g
     }
 
     /// Granules not in use by any file, among the first `limit`.
@@ -156,10 +207,10 @@ impl<'a> RsDos<'a> {
         let mut granule = first;
         let fault = loop {
             if u32::from(granule) >= self.granules {
-                break Some(format!("granule {granule} is off the disk"));
+                break Some(Fault::OffDisk(granule));
             }
             if granules.len() >= self.granules as usize {
-                break Some("the granules loop".into());
+                break Some(Fault::Loop);
             }
             granules.push(granule);
             let next = self.fat[usize::from(granule)];
@@ -171,8 +222,10 @@ impl<'a> RsDos<'a> {
                     last_sectors: usize::from(next & 0x3F),
                     fault: None,
                 };
+            } else if next == FAT_FREE {
+                break Some(Fault::Free(granule));
             } else {
-                break Some(format!("granule {granule} is not in use"));
+                break Some(Fault::BadFat(granule, next));
             }
         };
         Chain {
@@ -191,9 +244,9 @@ impl<'a> RsDos<'a> {
         let n = chain.last_sectors;
         if chain.fault.is_none() {
             if n > GRANULE_SECTORS {
-                chain.fault = Some(format!("{n} sectors in a last granule"));
+                chain.fault = Some(Fault::LastSectors(n));
             } else if entry.last_bytes > 256 || (n == 0 && entry.last_bytes != 0) {
-                chain.fault = Some(format!("{} bytes in the last sector", entry.last_bytes));
+                chain.fault = Some(Fault::LastBytes(entry.last_bytes));
             }
         }
         let sectors = full * GRANULE_SECTORS + n;
@@ -279,9 +332,15 @@ pub(crate) fn detect(image: &DiskImage) -> Option<u32> {
 /// Whether track 17 holds a FAT and directory for a disk of `granules`.
 fn track17_is_rsdos(image: &DiskImage, fat: &[u8; 256], granules: u32) -> bool {
     let table = &fat[..granules as usize];
-    if !table.iter().all(|&b| {
-        u32::from(b) < granules || (FAT_LAST..=FAT_LAST_MAX).contains(&b) || b == FAT_FREE
-    }) {
+    // FAT bytes that are no granule, end of chain or free mark. A few are
+    // damage (for `validate` to report); many mean this isn't a FAT.
+    let bad_fat = table
+        .iter()
+        .filter(|&&b| {
+            !(u32::from(b) < granules || (FAT_LAST..=FAT_LAST_MAX).contains(&b) || b == FAT_FREE)
+        })
+        .count();
+    if bad_fat > table.len() / 16 {
         return false;
     }
     let all_ff = fat.iter().all(|&b| b == FAT_FREE);
@@ -316,8 +375,13 @@ fn track17_is_rsdos(image: &DiskImage, fat: &[u8; 256], granules: u32) -> bool {
     if live > 0 {
         // Real disks have a few files whose granules are wrong (copy
         // protection, or damage). That's for `validate` to report, so a
-        // disk is only refused when most of its files are wrong.
-        return broken * 4 <= live;
+        // disk is only refused when most of its files are wrong: at least
+        // one must be sound, and no more than a quarter (but always one)
+        // broken.
+        return live > broken && broken <= (live / 4).max(1);
+    }
+    if bad_fat > 0 {
+        return false;
     }
     // With no files, nothing can have put anything in the FAT (KILL frees
     // a file's granules), so it must show every granule free (or the

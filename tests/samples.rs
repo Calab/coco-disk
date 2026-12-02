@@ -128,6 +128,7 @@ fn samples_accept_changes() {
                 .collect()
         };
         let before = snapshot(&vol);
+        let sound = vol.validate().unwrap().is_empty();
         let free = vol.free_granules().unwrap();
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
         match vol.write("ZZTEST.DAT", FileType::Data, false, &data) {
@@ -144,6 +145,10 @@ fn samples_accept_changes() {
         }
         changed += 1;
         assert!(vol.read("ZZTEST.DAT").unwrap() == data, "{name}");
+        // A sound disk stays sound.
+        if sound {
+            assert_eq!(vol.validate().unwrap(), [], "{name}");
+        }
         assert_eq!(vol.free_granules().unwrap(), free - 3, "{name}");
         assert_eq!(vol.list("").unwrap().len(), list.len() + 1, "{name}");
         for (file, contents) in &before {
@@ -161,6 +166,9 @@ fn samples_accept_changes() {
         if !list.iter().any(|e| e.damaged) {
             assert_eq!(vol.free_granules().unwrap(), free, "{name}");
         }
+        if sound {
+            assert_eq!(vol.validate().unwrap(), [], "{name}");
+        }
         // (A damaged file the new file took a granule from may now look
         // fine, so check the files that were fine before.)
         for (file, contents) in &before {
@@ -170,4 +178,37 @@ fn samples_accept_changes() {
         println!("{name}: changed and put back");
     }
     println!("{changed} disks changed");
+}
+
+/// Check every RS-DOS sample: the sector map covers the image, agrees with
+/// the free space, and `validate` says something sensible. Run with
+/// `--nocapture` to see what it finds on these real (sometimes damaged)
+/// disks.
+#[test]
+fn samples_validate() {
+    use coco_disk::{FileSystem, SectorUse, Volume};
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let count = image.sector_count() as usize;
+        let vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::RsDos {
+            continue;
+        }
+        let map = vol.sector_map().unwrap();
+        assert_eq!(map.len(), count, "{name}");
+        let free = map.iter().filter(|u| **u == SectorUse::Free).count();
+        let problems = vol.validate().unwrap();
+        println!("{name}: {} problems", problems.len());
+        for p in problems.iter().take(6) {
+            println!("    {p}");
+        }
+        if problems.len() > 6 {
+            println!("    ... and {} more", problems.len() - 6);
+        }
+        // Granules past the end of a cut-short image aren't in the map,
+        // so the map's free sectors are the free ones that exist.
+        assert!(free as u32 <= vol.free_sectors().unwrap() + 9, "{name}");
+    }
 }

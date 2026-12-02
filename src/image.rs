@@ -329,7 +329,7 @@ impl DiskImage {
     }
 
     /// The index of a sector from where it is on the disk.
-    fn index_of(&self, cylinder: u32, side: u32, sector: u32) -> Result<u32> {
+    pub(crate) fn index_of(&self, cylinder: u32, side: u32, sector: u32) -> Result<u32> {
         let not_found = || Error::SectorNotFound {
             cylinder,
             side,

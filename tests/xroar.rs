@@ -224,6 +224,37 @@ fn writer_matches_real_disk_basic() {
         // The disk should read back through the library too.
         let again = Volume::open(DiskImage::from_bytes(&theirs).unwrap()).unwrap();
         assert!(again.list("").is_ok());
+        // What the real machine wrote is sound, as far as validate can tell,
+        // and so is what this crate wrote.
+        assert_eq!(
+            again.validate().unwrap(),
+            [],
+            "scenario {seed}: real ROM's disk"
+        );
+        assert_eq!(vol.validate().unwrap(), [], "scenario {seed}: our disk");
     }
     assert_eq!(failures, 0, "{failures} scenarios differ from the real ROM");
+}
+
+/// The scenarios the real-ROM test runs cover every kind of change, and
+/// sizes at the boundaries (this one needs no XRoar).
+#[test]
+fn scenarios_cover_every_kind_of_change() {
+    let ops: Vec<Op> = (1..=16).flat_map(scenario).collect();
+    let count = |f: fn(&Op) -> bool| ops.iter().filter(|o| f(o)).count();
+    let writes = count(|o| matches!(o, Op::Write(..)));
+    let overwrites = count(|o| matches!(o, Op::Overwrite(..)));
+    let kills = count(|o| matches!(o, Op::Kill(..)));
+    let renames = count(|o| matches!(o, Op::Rename(..)));
+    println!("{writes} writes, {overwrites} overwrites, {kills} kills, {renames} renames");
+    assert!(writes >= 40 && overwrites >= 8 && kills >= 8 && renames >= 8);
+    let size = |o: &Op| match o {
+        Op::Write(_, n) | Op::Overwrite(_, n) => Some(*n),
+        _ => None,
+    };
+    let sizes: Vec<usize> = ops.iter().filter_map(size).collect();
+    assert!(sizes.contains(&0));
+    assert!(sizes.iter().any(|n| n % 256 == 0 && *n > 0));
+    assert!(sizes.iter().any(|n| n % 2304 == 0 && *n > 0));
+    assert!(sizes.iter().any(|n| *n > 2304 * 2));
 }

@@ -1,13 +1,14 @@
-//! List everything on a Color Computer disk image.
+//! List everything on a Color Computer disk image, then check it.
 //!
 //! ```text
 //! cargo run --example ls -- GAMES.DSK
 //! ```
 //!
 //! Shows the disk as Disk BASIC's `DIR` would: name, extension, file type,
-//! whether it is ASCII or binary, and the size, then the space left. A
-//! disk with no file system this crate can read (OS-9 and DragonDOS are
-//! recognised but not supported yet) is reported as sectors only.
+//! whether it is ASCII or binary, and the size, then the space left, then
+//! any problems `validate` finds. A disk with no file system this crate can
+//! read (OS-9 and DragonDOS are recognised but not supported yet) is
+//! reported as sectors only.
 
 use coco_disk::{DiskImage, Volume};
 
@@ -43,5 +44,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!("{} bytes free.", vol.free_bytes()?);
+
+    let problems = vol.validate()?;
+    println!();
+    if problems.is_empty() {
+        println!("No problems found.");
+    }
+    for problem in problems {
+        println!("Problem: {problem}");
+    }
     Ok(())
 }

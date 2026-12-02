@@ -97,13 +97,39 @@
 //! BASIC finds the first.
 //!
 //! ## Telling it from other disks
-//! Nothing marks an RS-DOS disk. This crate takes a disk to be RS-DOS when
-//! the FAT's bytes are all valid for 35, 40 or the image's tracks, and
-//! the directory's entries have printable names and a valid ASCII flag, with
-//! most files' granule chains ending properly (a few wrong ones are
-//! reported as damaged, not refused). A disk with no files is taken to be
-//! RS-DOS if its FAT has every granule free. OS-9 and DragonDOS are
-//! tested for first.
+//! Nothing marks an RS-DOS disk, so [`crate::Volume::open`] has to decide
+//! from what is on track 17. OS-9 and DragonDOS are tested for first, then
+//! RS-DOS, which a disk is taken to be when all of these hold:
+//!
+//! * the FAT table, taken first as one granule pair for each track of the
+//!   image (after the directory track), then as 40 tracks, then as 35, has
+//!   no more than one bad byte in 16 (a byte that is no granule number, no
+//!   end of chain and not `$FF`). The first that passes is the disk's
+//!   granule count;
+//! * every entry in the directory, up to the end marker, has a printable
+//!   name and `$00` or `$FF` for its ASCII flag. The file type isn't
+//!   checked: programs use types beyond 0 to 3;
+//! * at least one file's granule chain ends properly, and no more than a
+//!   quarter of the files (but always allowed one) have chains that don't.
+//!
+//! These are looser than the Toolshed tools' checks, on purpose: real disks
+//! are damaged or copy-protected, and a disk that is refused can't be
+//! listed or checked at all. So a damaged disk opens, with its files marked
+//! [`crate::DirEntry::damaged`] and the faults reported by
+//! [`crate::Volume::validate`]. The price is that a disk that is mostly
+//! something else could occasionally be taken for RS-DOS; none of the
+//! sample disks was. A disk with only damaged files, too many bad FAT
+//! bytes, or too many files with bad chains is not taken to be RS-DOS, and
+//! is read as raw sectors ([`crate::Volume::open_raw`] opens any disk that
+//! way).
+//!
+//! A disk with no files is RS-DOS if its FAT shows every granule free (or
+//! the "skitzo" pattern of 34 zeros then free: [`crate::Volume::format`]
+//! doesn't make it, but Toolshed does). One whose directory has only killed
+//! entries is the same. A track 17 of nothing but `$FF`, which is what
+//! DSKINI writes, counts as a new empty disk only if every byte of the whole
+//! image is `$FF`, as a track 17 left unused on some other disk looks the
+//! same.
 //!
 //! ## What Disk BASIC does when it writes
 //! Found by running the real Disk BASIC 1.1 ROM in XRoar on many disks and
@@ -151,3 +177,15 @@
 //!   ROM fills it from its I/O buffer (the sector before it, or whatever RAM
 //!   held), which isn't the same from one call to the next. This crate
 //!   leaves what the sector held.
+//!
+//! ## What `validate` checks
+//! Each file's granule chain is followed from its entry: it must stay on the
+//! disk, not loop, never reach a granule the FAT calls free, end in a byte
+//! from `$C1` to `$C9`, and the last sector must hold 256 bytes at most.
+//! Then no granule may belong to two files, none may be marked in use that no
+//! file uses, and no two files may share a name. A FAT longer than 68
+//! granules is taken to end where its trailing zeros start, since Disk BASIC
+//! writes back 68 granules and zeros whatever the disk. Real disks do have
+//! these problems: copy-protected ones mark granules used on purpose, and a
+//! FLEX disk made to boot from Disk BASIC fills the FAT with its own
+//! data. Reporting them changes nothing.

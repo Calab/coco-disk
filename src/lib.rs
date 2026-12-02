@@ -9,6 +9,7 @@
 
 #![warn(missing_docs)]
 
+mod check;
 mod error;
 pub mod formats;
 mod image;
@@ -16,6 +17,7 @@ mod names;
 mod rsdos;
 mod volume;
 
+pub use check::{Problem, SectorUse};
 pub use error::{Error, Result};
 pub use image::{Container, DiskImage};
 pub use volume::{DirEntry, EntryKind, Features, FileSystem, FileType, Layout, Volume};
