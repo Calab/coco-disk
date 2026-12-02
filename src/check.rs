@@ -5,7 +5,7 @@
 use std::fmt;
 
 use crate::error::Result;
-use crate::image::{Container, DiskImage};
+use crate::image::DiskImage;
 use crate::names;
 use crate::os9::{self, Os9};
 use crate::rsdos::{
@@ -488,7 +488,7 @@ fn reason(
         Ok(_) => None,
         Err(crate::error::Error::SectorNotFound { .. })
         | Err(crate::error::Error::SectorIndexOutOfRange { .. })
-            if owned || image.container() == Container::Dmk =>
+            if owned || image.records_tracks() =>
         {
             Some("it isn't on the track, or its ID field is damaged".into())
         }

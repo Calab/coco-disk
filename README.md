@@ -1,7 +1,7 @@
 # coco-disk
 
 A Rust library for TRS-80 Color Computer (and Dragon) disk images: raw
-`.DSK`, JVC, VDK and DMK files, and the files on them under **RS-DOS**
+`.DSK`, JVC, VDK, DMK and CocoSDC SDF files, and the files on them under **RS-DOS**
 (Disk BASIC), **OS-9** (RBF, floppy and hard disk images) and
 **DragonDOS**. No dependencies.
 
@@ -79,12 +79,14 @@ dates, and `/`-separated directories), and any problems found on the disk.
 - say what a disk's file system supports (`features()`).
 
 `DiskImage` gives sector-by-sector access for anything else, and handles
-the containers: raw, JVC (with its header), VDK, and DMK, which is kept
-lossless (sector tables, CRCs, protected tracks) and can be written with
-the CRC recalculated, kept or set. **FLEX** disks are recognised, and give
+the containers: raw, JVC (with its header), VDK, and DMK and the CocoSDC's
+SDF, which are kept lossless (sector tables, CRCs, protected tracks) and
+can be written with the CRC recalculated, kept or set. A DMK image can be
+converted to SDF and back (`DiskImage::convert`). **FLEX** disks are recognised, and give
 sector access only.
 
-Not covered: FLEX, HFE and the GIMIX native formats, writing
+Not covered: FLEX, HFE and the GIMIX native formats, single-density SDF
+tracks (no sample has one), writing
 double-sided or 80-track RS-DOS and DragonDOS disks (they can be read),
 OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
 OS-9 Level 2 allocation (disks from them are read and checked, but writes
@@ -100,6 +102,7 @@ cargo run --example extract -- GAMES.DSK HELLO.BAS h.bas  # read a file
 cargo run --example add -- GAMES.DSK HELLO.BAS h.bas   # write a file
 cargo run --example sectors -- GAMES.DSK 17 3          # look at a sector
 cargo run --example new-disk -- NEW.DSK                # make a new disk
+cargo run --example convert -- GAME.DMK GAME.SDF       # DMK <-> CocoSDC SDF
 ```
 
 And:

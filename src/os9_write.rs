@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::image::{Container, DiskImage};
+use crate::image::DiskImage;
 use crate::os9::{
     self, ATTR_DIRECTORY, DIR_ENTRY, Fd, MAX_SEGMENTS, NAME_LEN, Os9, SECTOR, Segment,
 };
@@ -172,8 +172,7 @@ impl<'a> Editor<'a> {
         let first = cluster * self.spc();
         (first..first + self.spc()).all(|s| {
             s < self.image.sector_count()
-                && (self.image.container() != Container::Dmk
-                    || self.image.read_sector_at(s).is_ok())
+                && (!self.image.records_tracks() || self.image.read_sector_at(s).is_ok())
         })
     }
 

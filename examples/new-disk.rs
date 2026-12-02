@@ -15,8 +15,9 @@
 //! The kind of file comes from its extension: `.dsk` is a plain image of
 //! sectors (what nearly every emulator reads), `.jvc` has a JVC header
 //! (which a standard disk doesn't need, so it comes out the same), `.vdk`
-//! is the Dragon's format, and `.dmk` records every track as a controller
-//! sees it (what XRoar makes when it formats a new disk). The disk is
+//! is the Dragon's format, `.dmk` records every track as a controller
+//! sees it (what XRoar makes when it formats a new disk), and `.sdf` is the
+//! CocoSDC's format, which does the same. The disk is
 //! formatted as Disk BASIC's DSKINI does it: a `.dmk` is byte for byte what
 //! the real DSKINI writes.
 
@@ -41,7 +42,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("jvc") => Container::Jvc,
         Some("vdk") => Container::Vdk,
         Some("dmk") => Container::Dmk,
-        _ => return Err("the file name must end in .dsk, .jvc, .vdk or .dmk".into()),
+        Some("sdf") => Container::Sdf,
+        _ => return Err("the file name must end in .dsk, .jvc, .vdk, .dmk or .sdf".into()),
     };
     let layout =
         match args.get(1).map(String::as_str) {

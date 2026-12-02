@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use crate::dmk::{self, Dmk};
 use crate::error::{Error, Result};
+use crate::sdf;
 
 /// The first two bytes of a VDK file.
 const VDK_MAGIC: [u8; 2] = *b"dk";
@@ -37,6 +38,12 @@ pub enum Container {
     /// raw images can't, so it is kept exactly as it is, and only the
     /// sectors you ask to change are touched. See [`crate::formats`].
     Dmk,
+    /// A CocoSDC `.sdf` file: a 512-byte header (`SDF1`), then a fixed-size
+    /// record for each track (up to 80 cylinders, one or two sides) with a
+    /// table of its sectors and the raw bytes of the track. Like DMK it
+    /// holds what copy protection needs (bad CRCs, deleted data marks, ID-only
+    /// sectors) and is kept exactly as it is. See [`crate::formats`].
+    Sdf,
 }
 
 /// What to do about a sector's CRC when its data is written, in
@@ -179,6 +186,11 @@ impl DiskImage {
             )));
         }
         let header = match container {
+            Container::Sdf => {
+                // Formatted as DSKINI does it, every sector zeros.
+                let bytes = sdf::format_file(cylinders, sides, sectors_per_track, sector_size, 0)?;
+                return Self::from_sdf(&bytes);
+            }
             Container::Dmk => {
                 // Formatted as DSKINI does it, every sector zeros.
                 let bytes = dmk::format_file(cylinders, sides, sectors_per_track, sector_size, 0)?;
@@ -237,6 +249,10 @@ impl DiskImage {
         }
         if bytes.starts_with(&VDK_MAGIC) {
             return Self::from_vdk(bytes);
+        }
+        // Before raw: an SDF file's length is a multiple of 256.
+        if sdf::looks_like_sdf(bytes) {
+            return Self::from_sdf(bytes);
         }
         if bytes.len().is_multiple_of(256) {
             return Ok(Self::from_raw(bytes));
@@ -323,6 +339,58 @@ impl DiskImage {
             trailing: Vec::new(),
             dmk: Some(map),
         })
+    }
+
+    fn from_sdf(bytes: &[u8]) -> Result<Self> {
+        let map = sdf::parse(&bytes[..sdf::HEADER_LEN], &bytes[sdf::HEADER_LEN..])?;
+        let count = u64::from(map.tracks) * u64::from(map.sides) * u64::from(map.spt);
+        Ok(Self {
+            container: Container::Sdf,
+            header: bytes[..sdf::HEADER_LEN].to_vec(),
+            sector_size: map.size,
+            sectors_per_track: map.spt,
+            sides: map.sides,
+            first_sector: map.first,
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            data: bytes[sdf::HEADER_LEN..].to_vec(),
+            trailing: Vec::new(),
+            dmk: Some(map),
+        })
+    }
+
+    /// The same disk in another file format, for the two that record tracks:
+    /// a DMK image as an SDF one, and an SDF image as a DMK one (the
+    /// CocoSDC's `dmk2sdf` does the first). Every sector keeps its ID, data,
+    /// deleted mark and CRC state. An SDF track holds at most 6,250 bytes and
+    /// 31 sectors, 80 cylinders in all, so a DMK image that doesn't fit is
+    /// refused; going the other way the last 22 bytes of each DMK track are
+    /// filled in with `$4E`, as a gap.
+    ///
+    /// ```
+    /// use coco_disk::{Container, DiskImage};
+    ///
+    /// let dmk = DiskImage::new(Container::Dmk, 35, 1, 18, 256)?;
+    /// let sdf = dmk.convert(Container::Sdf)?;
+    /// assert_eq!(sdf.container(), Container::Sdf);
+    /// assert_eq!(sdf.to_bytes().len(), 512 + 35 * 6656);
+    /// assert_eq!(sdf.convert(Container::Dmk)?.to_bytes(), dmk.to_bytes());
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn convert(&self, to: Container) -> Result<Self> {
+        match (self.container, to) {
+            (from, to) if from == to => Ok(self.clone()),
+            (Container::Dmk, Container::Sdf) => Self::from_sdf(&sdf::from_dmk(&self.to_bytes())?),
+            (Container::Sdf, Container::Dmk) => Self::from_dmk(&sdf::to_dmk(&self.to_bytes())?),
+            (from, to) => Err(Error::NotRepresentable(format!(
+                "converting a {from:?} image to {to:?} (only DMK and SDF images record tracks)"
+            ))),
+        }
+    }
+
+    /// Whether the file records tracks, with a table of the sectors on each
+    /// (DMK and SDF), so a sector can be missing, have a bad CRC and so on.
+    pub(crate) fn records_tracks(&self) -> bool {
+        matches!(self.container, Container::Dmk | Container::Sdf)
     }
 
     fn from_vdk(bytes: &[u8]) -> Result<Self> {

@@ -130,6 +130,75 @@
 //! of a new disk is zeros, or `$FF` once formatted by [`crate::Volume::format`],
 //! as DSKINI leaves it.
 //!
+//! ## SDF (`.sdf`, the CocoSDC's format)
+//! Made for the CocoSDC (the SD-card disk controller) to hold disks that
+//! need a controller's view of the tracks, as DMK does, but in records of a
+//! fixed size that a small microcontroller can read. It is a close cousin,
+//! and this crate reads it into the same model of sectors as DMK. The layout
+//! is from the CocoSDC site and was checked against the 22 SDF disks in the
+//! sample set (all of which read and write back byte for byte).
+//!
+//! | Header offset | Meaning |
+//! |---|---|
+//! | 0–3 | `SDF1` |
+//! | 4 | cylinders (80 at most) |
+//! | 5 | sides (1 or 2) |
+//! | 6 | `$FF` if write protected, else `$00` |
+//! | 7 | `$01` if some sector's ID field lies inside another's data (a protection scheme), else `$00` |
+//! | 8–511 | zero |
+//!
+//! The file is 512 bytes of header and then one record of **6,656 bytes** for
+//! each track, cylinder by cylinder and side by side, so 512 + 6,656 × tracks
+//! bytes (266,752 for 40 cylinders, one side; the samples are that and 233,472
+//! and 240,128). A file may lack its last tracks. Each record is:
+//!
+//! * a **256-byte track header**: byte 0 the number of sectors the track
+//!   lists (31 at most), bytes 8 onwards a table of 8-byte entries (248
+//!   bytes, unused ones zero);
+//! * **6,250 bytes of the track** as a controller sees it (a double-density
+//!   track at 250 kbit/s and 300 rpm), gaps, sync bytes, address marks and
+//!   CRCs included;
+//! * 150 bytes of padding, `$EE` in every sample. (A few samples have a
+//!   sector whose last bytes reach into it, so offsets are trusted up to the
+//!   end of the record; a sector that runs off the end of the record is
+//!   listed with no data.)
+//!
+//! **A table entry** (offsets are from the start of the record, so the first
+//! byte of the track is at 256):
+//!
+//! | Entry bytes | Meaning |
+//! |---|---|
+//! | 0–1 | little-endian: the offset of the **first byte of the ID field after its `$FE` mark** (the cylinder), in the low 14 bits; bit 14 single density (each byte stored twice, as in DMK); bit 15 the ID field's CRC is bad |
+//! | 2–3 | the offset of the **first byte of the data after its data mark**, low 14 bits (0 if the sector has no data field); bit 14 the data mark says deleted; bit 15 the data's CRC is bad |
+//! | 4–7 | the cylinder, side, sector number and size code from the ID field |
+//!
+//! **The two bad-CRC flags are what a controller is made to report**, not a
+//! summary of the bytes: the 22 samples have 42 sectors (on `SHAMUS`'s track
+//! 17) flagged bad whose stored CRC bytes are right, which is how the disk
+//! keeps its protection. This crate goes by the flags: reading a sector
+//! flagged bad in its ID field finds no sector, and writing a sector keeps the
+//! flag in step (`Recalculate` clears it; `Keep` leaves a bad sector bad,
+//! whatever the data; `Set` flags the sector unless the CRC given is right).
+//!
+//! **Differences from DMK.** Offsets are explicit, so a sector's data can lie
+//! anywhere on the track; a DMK reader finds data only within a short window
+//! after the ID field. A DMK track has 128 bytes of table and any length;
+//! SDF's is 256 and fixed. Everything else (gap bytes, marks, CRC-CCITT) is
+//! the same, and a track laid out by DSKINI has the same bytes, 128 further
+//! on: 220 of the samples' tracks have exactly the table this crate makes.
+//!
+//! **Making and converting.** [`crate::DiskImage::new`] with
+//! `Container::Sdf` formats every track as DSKINI does (the DMK track, trimmed
+//! to 6,250 bytes: its last 22 bytes are gap) with the same table the
+//! samples have, and [`crate::DiskImage::convert`] changes a DMK image
+//! into an SDF one and back, as the CocoSDC site's `dmk2sdf` does (this
+//! crate's output was not compared with that tool's). Every sector keeps its
+//! ID, data, deleted mark and CRC state; an image that can't be held (a
+//! sector that doesn't fit in the record, or an SDF disk whose data lies
+//! where a DMK reader would not find it, as on two protected samples, `SHAMUS` and
+//! `scene`) is refused, not changed. Single-density tracks follow the DMK
+//! rule of every byte twice; no sample has one.
+//!
 //! # RS-DOS (Disk BASIC)
 //!
 //! A disk is 35 or 40 tracks (or more) of 18 sectors of 256 bytes, read

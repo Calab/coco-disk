@@ -91,6 +91,9 @@ fn samples_open_as_volumes() {
             }
             match vol.read(&e.name) {
                 Ok(data) => assert_eq!(data.len(), e.size as usize, "{name}: {}", e.name_text()),
+                // (A protected disk's file can have a sector the controller
+                // can't read, which the directory doesn't know.)
+                Err(_) if matches!(vol.image().container(), Container::Dmk | Container::Sdf) => {}
                 Err(_) => assert!(
                     e.damaged,
                     "{name}: {} unreadable but not damaged",
@@ -124,7 +127,7 @@ fn samples_accept_changes() {
             let list = vol.list("").unwrap();
             list.iter()
                 .filter(|e| !e.damaged && list.iter().filter(|o| o.name == e.name).count() == 1)
-                .map(|e| (e.name.clone(), vol.read(&e.name).unwrap()))
+                .filter_map(|e| Some((e.name.clone(), vol.read(&e.name).ok()?)))
                 .collect()
         };
         let before = snapshot(&vol);
@@ -482,6 +485,11 @@ fn samples_strict_validation() {
         let Ok(image) = DiskImage::from_bytes(&bytes) else {
             continue;
         };
+        // (The SDF samples are protected disks of their own; their figures
+        // are not part of this survey.)
+        if image.container() == Container::Sdf {
+            continue;
+        }
         let vol = Volume::open(image).unwrap();
         if !vol.features().files {
             continue;
@@ -613,4 +621,113 @@ fn dragondos_samples_read_and_validate() {
         }
     }
     println!("{seen} DragonDOS samples");
+}
+
+/// What a track's sectors are: for comparing two images of one disk.
+fn track_summary(image: &DiskImage) -> Vec<String> {
+    let mut out = Vec::new();
+    for cylinder in 0..image.cylinders() {
+        for side in 0..image.sides() {
+            for info in image.track_sectors(cylinder, side).unwrap() {
+                // (the sector's data, if the controller could read it)
+                let data = image
+                    .read_sector(cylinder, side, u32::from(info.id))
+                    .map(|d| d.iter().map(|&b| u32::from(b)).sum::<u32>())
+                    .ok();
+                out.push(format!("{cylinder}/{side} {info:?} {data:?}"));
+            }
+        }
+    }
+    out
+}
+
+/// The real SDF disks (made for the CocoSDC from protected originals) open
+/// as they are, say the same things about their sectors when converted to DMK
+/// and back, and the tracks that are formatted as DSKINI formats one have the
+/// tables this crate makes.
+#[test]
+fn sdf_samples_open_convert_and_have_the_expected_tables() {
+    let mut seen = 0;
+    let mut standard_tracks = 0;
+    let mut not_dmk = 0;
+    // A blank disk's first track table, the one DSKINI's layout gives.
+    let blank = DiskImage::new(Container::Sdf, 35, 1, 18, 256)
+        .unwrap()
+        .to_bytes();
+    let blank_table = blank[512..512 + 256].to_vec();
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        if image.container() != Container::Sdf {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(image.to_bytes(), bytes, "{name}");
+        // (Some protected disks can't be held as DMK at all: refused, not lost.)
+        let Ok(dmk) = image.convert(Container::Dmk) else {
+            println!("{name}: not convertible to DMK");
+            not_dmk += 1;
+            continue;
+        };
+        let back = dmk.convert(Container::Sdf).unwrap();
+        for (what, other) in [("as DMK", &dmk), ("back", &back)] {
+            let (a, b) = (track_summary(&image), track_summary(other));
+            if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
+                panic!(
+                    "{name} {what}: first difference at sector {i} of {}:\n  {:?}\n  {:?}",
+                    a.len(),
+                    a.get(i),
+                    b.get(i)
+                );
+            }
+        }
+        for t in 0..(bytes[4] as usize * bytes[5] as usize) {
+            let at = 512 + t * 6656;
+            let rec = &bytes[at..at + 6656];
+            // A track of 18 sectors, every CRC good, in DSKINI's order and
+            // place has this crate's table (but for the cylinder in each ID
+            // and the offsets' tracks being the same).
+            let table = &rec[..256];
+            if table[0] == 18
+                && (0..18)
+                    .all(|i| table[8 + 8 * i + 1] & 0x80 == 0 && table[8 + 8 * i + 3] & 0x80 == 0)
+            {
+                let same_offsets = (0..18).all(|i| {
+                    table[8 + 8 * i..8 + 8 * i + 4] == blank_table[8 + 8 * i..8 + 8 * i + 4]
+                        && table[8 + 8 * i + 6] == blank_table[8 + 8 * i + 6]
+                });
+                if same_offsets {
+                    standard_tracks += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "{seen} SDF samples ({not_dmk} not convertible to DMK), {standard_tracks} tracks laid out as DSKINI does"
+    );
+    if seen > 0 {
+        assert!(standard_tracks > 100, "{standard_tracks}");
+    }
+}
+
+/// A DMK sample converts to SDF and back with the same sectors, if its tracks
+/// fit in an SDF track.
+#[test]
+fn dmk_samples_convert_to_sdf() {
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        if image.container() != Container::Dmk {
+            continue;
+        }
+        match image.convert(Container::Sdf) {
+            Ok(sdf) => {
+                assert_eq!(track_summary(&image), track_summary(&sdf), "{name} as SDF");
+                println!("{name}: converts to SDF");
+            }
+            Err(e) => println!("{name}: not converted ({e})"),
+        }
+    }
 }

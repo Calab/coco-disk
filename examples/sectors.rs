@@ -11,7 +11,7 @@
 //! of a double-sided disk with a fifth argument). Filling a sector changes
 //! the disk, and can damage it: use a copy.
 //!
-//! On a DMK image it also says what the track records about the sector
+//! On a DMK or SDF image it also says what the track records about the sector
 //! (deleted, a wrong CRC, an unusual size) and lists any sectors on the
 //! track a controller couldn't find: the marks of a copy-protected disk.
 

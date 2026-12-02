@@ -17,7 +17,7 @@ pub(crate) const HEADER_LEN: usize = 16;
 /// The table of sector pointers at the start of each track record.
 pub(crate) const TRACK_HEADER_LEN: usize = 128;
 /// Sector pointers a track record's table holds.
-const MAX_IDAMS: usize = TRACK_HEADER_LEN / 2;
+pub(crate) const MAX_IDAMS: usize = TRACK_HEADER_LEN / 2;
 /// The shortest and longest track record XRoar accepts: 0x0CC0 is a 3"
 /// single-density track, 0x2940 a high-density one.
 pub(crate) const TRACK_LEN_RANGE: std::ops::RangeInclusive<usize> = 0x0CC0..=0x2940;
@@ -81,6 +81,12 @@ pub(crate) struct DmkSector {
     pub id_crc_ok: bool,
     /// The data's CRC is right.
     pub data_crc_ok: bool,
+    /// Where the ID address mark (`$FE`) is, in the track records.
+    pub id_at: usize,
+    /// An SDF image's table entry for the sector (8 bytes, in the track
+    /// header), where the flags that say the CRCs are bad are kept: `None` in
+    /// a DMK image, which has only the bytes themselves.
+    pub entry_at: Option<usize>,
 }
 
 /// A DMK image's sectors.
@@ -344,7 +350,23 @@ pub(crate) fn write(records: &mut [u8], sector: &mut DmkSector, bytes: &[u8], cr
         put(records, at + step, lo);
     }
     let stored = u16::from_be_bytes([records[at], records[at + step]]);
+    let was_ok = sector.data_crc_ok;
     sector.data_crc_ok = stored == computed;
+    // An SDF image says in its table whether a sector's CRC is bad, and that
+    // is what a controller is made to report, whatever the bytes are. A sector
+    // marked bad stays so unless its CRC is made right.
+    if let Some(entry) = sector.entry_at {
+        if matches!(crc, Crc::Keep) && !was_ok {
+            sector.data_crc_ok = false;
+        }
+        let flags = u16::from_le_bytes([records[entry + 2], records[entry + 3]]);
+        let flags = if sector.data_crc_ok {
+            flags & !crate::sdf::FLAG_BAD_CRC
+        } else {
+            flags | crate::sdf::FLAG_BAD_CRC
+        };
+        records[entry + 2..entry + 4].copy_from_slice(&flags.to_le_bytes());
+    }
 }
 
 /// The sectors in one track record, which starts at `base` in the records.
@@ -386,6 +408,8 @@ fn find_sectors(record: &[u8], base: usize, one_byte: bool) -> Vec<DmkSector> {
             deleted: false,
             id_crc_ok,
             data_crc_ok: false,
+            id_at: base + at,
+            entry_at: None,
         };
         // The data mark follows within a window; without one (or with the
         // data running off the track) the sector has an ID field only.
@@ -428,7 +452,7 @@ fn find_data_mark(record: &[u8], start: usize, step: usize, double_density: bool
 /// The disk's usual sector size, sectors a track and first sector number:
 /// whichever is most common among the sectors of the tracks, so that a
 /// disk with a few protected tracks still has the layout of the rest.
-fn usual_layout(records: &[Vec<DmkSector>]) -> (usize, u32, u32) {
+pub(crate) fn usual_layout(records: &[Vec<DmkSector>]) -> (usize, u32, u32) {
     fn most_common<T: Ord + Copy>(items: impl Iterator<Item = T>, default: T) -> T {
         let mut counts = std::collections::BTreeMap::new();
         for item in items {
