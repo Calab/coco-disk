@@ -429,14 +429,19 @@
 //!   each, and never shrinks.
 //! * **A new directory entry** goes in the first slot whose name starts with
 //!   a zero byte (a deleted file's), else at the end.
-//! * **Deleting a file** zeroes all 29 name bytes of its directory entry
-//!   (the 3-byte descriptor sector stays), sets the descriptor's size to 0 and
+//! * **Deleting a file** zeroes the *first byte* of its directory entry's
+//!   name (the rest of the name and the 3-byte descriptor sector stay; found
+//!   by comparing whole disks with this crate's), sets the descriptor's size to 0 and
 //!   the first segment's count to 0 (its sector number stays) and zeroes the
 //!   rest of the segment list, then frees the descriptor's sector and every
 //!   sector of the segments in the bitmap. Attributes, owner, dates and link
 //!   count in the descriptor are left. The directory doesn't shrink.
-//! * **Renaming** rewrites the entry's name in place. **`attr`** changes only the
-//!   attribute bits asked for.
+//! * **Renaming** overwrites only as many bytes of the entry as the new name
+//!   has, so the end of a longer old name stays behind, unseen, after the new
+//!   name's last character (names end at the first character with its top
+//!   bit set). **`attr`** changes only the attribute bits asked for.
+//! * A descriptor with **no dates** (all zeros) is how a file made without a
+//!   clock is left; this crate does not count it as an oddity.
 //! * **Writing to a name that exists** is an error (OS-9 error 218): `copy`
 //!   and a shell redirection both refuse. Replacing a file is deleting it and
 //!   writing it again.

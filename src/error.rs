@@ -53,14 +53,20 @@ pub enum Error {
     BadDate(String),
     /// The name breaks the file system's rules; the text says how.
     BadName(String),
-    /// Not enough free space for the file. RS-DOS gives space out in
-    /// granules of 9 sectors (2,304 bytes).
+    /// Not enough free space for the change. The units are those the file
+    /// system gives space out in: RS-DOS granules (9 sectors, 2,304 bytes), OS-9
+    /// clusters (usually a sector).
     DiskFull {
-        /// Granules the change needs.
+        /// Units the change needs.
         needed: u32,
-        /// Granules free.
+        /// Units free.
         free: u32,
     },
+    /// OS-9: the file would need more than the 48 segments a file descriptor
+    /// holds, because the free space is too broken up.
+    TooFragmented(String),
+    /// Only an empty directory can be deleted.
+    DirectoryNotEmpty(String),
     /// The directory has no room for another entry (RS-DOS holds 72).
     DirectoryFull,
     /// The image can't be changed that way (e.g. a VDK file can't hold
@@ -98,9 +104,16 @@ impl fmt::Display for Error {
             Error::BadDate(when) => write!(f, "bad date: {when}"),
             Error::BadName(why) => write!(f, "bad name: {why}"),
             Error::DiskFull { needed, free } => {
-                write!(f, "disk full: {needed} granules needed, {free} free")
+                write!(f, "disk full: {needed} units of space needed, {free} free")
             }
             Error::DirectoryFull => write!(f, "the directory is full"),
+            Error::TooFragmented(name) => {
+                write!(
+                    f,
+                    "{name} would need more than 48 pieces: the free space is too broken up"
+                )
+            }
+            Error::DirectoryNotEmpty(name) => write!(f, "{name} is not empty"),
             Error::NotRepresentable(why) => write!(f, "can't be stored that way: {why}"),
         }
     }

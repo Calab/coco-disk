@@ -11,7 +11,7 @@
 //! cargo test --test xroar -- --ignored --nocapture
 //! ```
 
-use coco_disk::{Container, DiskImage, FileType, Layout, Volume};
+use coco_disk::{Container, DiskImage, FileType, Layout, Volume, WriteOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -54,12 +54,20 @@ fn basic(op: &Op) -> String {
 fn apply(vol: &mut Volume, op: &Op) {
     match op {
         Op::Write(name, size) => vol
-            .write(name, FileType::Data, true, &content(*size))
+            .write(
+                name,
+                &content(*size),
+                &WriteOptions::rsdos(FileType::Data, true),
+            )
             .unwrap(),
         Op::Overwrite(name, size) => {
             vol.set_overwrite(true);
-            vol.write(name, FileType::Data, true, &content(*size))
-                .unwrap();
+            vol.write(
+                name,
+                &content(*size),
+                &WriteOptions::rsdos(FileType::Data, true),
+            )
+            .unwrap();
             vol.set_overwrite(false);
         }
         Op::Kill(name) => vol.delete(name).unwrap(),

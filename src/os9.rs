@@ -15,18 +15,18 @@ use crate::timestamp::Timestamp;
 /// Bytes in a sector.
 pub(crate) const SECTOR: usize = 256;
 /// Segments a file descriptor holds.
-const MAX_SEGMENTS: usize = 48;
+pub(crate) const MAX_SEGMENTS: usize = 48;
 /// Bytes in a directory entry: 29 of name, 3 of file descriptor sector.
-const DIR_ENTRY: usize = 32;
-const NAME_LEN: usize = 29;
+pub(crate) const DIR_ENTRY: usize = 32;
+pub(crate) const NAME_LEN: usize = 29;
 /// The attribute bit of a directory.
 pub(crate) const ATTR_DIRECTORY: u8 = 0x80;
 
-fn u16_at(b: &[u8], at: usize) -> u32 {
+pub(crate) fn u16_at(b: &[u8], at: usize) -> u32 {
     u32::from(u16::from_be_bytes([b[at], b[at + 1]]))
 }
 
-fn u24_at(b: &[u8], at: usize) -> u32 {
+pub(crate) fn u24_at(b: &[u8], at: usize) -> u32 {
     (u32::from(b[at]) << 16) | (u32::from(b[at + 1]) << 8) | u32::from(b[at + 2])
 }
 
@@ -70,6 +70,9 @@ pub(crate) struct Lsn0 {
     pub created: [u8; 5],
     /// The disk's name (DD.NAM).
     pub name: Vec<u8>,
+    /// The segment allocation size, in sectors: the least a file is given
+    /// at a time (`PD.SAS` in the path options, usually 8).
+    pub sas: u32,
 }
 
 /// A run of sectors a file lies in.
@@ -97,6 +100,11 @@ pub(crate) struct Fd {
 }
 
 impl Fd {
+    /// A file descriptor from the bytes of its sector.
+    pub fn parse_sector(lsn: u32, b: &[u8]) -> Self {
+        Self::parse(lsn, b)
+    }
+
     fn parse(lsn: u32, b: &[u8]) -> Self {
         let mut segments = Vec::new();
         for i in 0..MAX_SEGMENTS {
@@ -186,6 +194,7 @@ impl<'a> Os9<'a> {
             boot_size: u16_at(&b, 24),
             created: b[26..31].try_into().unwrap(),
             name: decode_name(&b[31..63]),
+            sas: u32::from(b[77]).max(1),
         };
         if lsn0.total < 3
             || lsn0.map_bytes == 0
@@ -197,6 +206,11 @@ impl<'a> Os9<'a> {
             return Err(not("LSN 0 holds nothing like a disk's description"));
         }
         Ok(Self { image, lsn0 })
+    }
+
+    /// The disk image.
+    pub fn image(&self) -> &'a DiskImage {
+        self.image
     }
 
     /// A sector, by its LSN.
@@ -474,6 +488,7 @@ pub(crate) mod tests {
         l[16] = 2;
         l[17..19].copy_from_slice(&18u16.to_be_bytes());
         l[26..31].copy_from_slice(&[98, 3, 14, 16, 20]);
+        l[77..79].copy_from_slice(&8u16.to_be_bytes());
         l[31..63].copy_from_slice(&{
             let mut n = [0; 32];
             n[..4].copy_from_slice(b"TEST");

@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
 use crate::os9::{self, DirItem, Fd, Os9};
+use crate::os9_write;
 use crate::rsdos::{self, GRANULE_BYTES, RsDos};
 use crate::timestamp::Timestamp;
 
@@ -256,6 +257,103 @@ impl std::fmt::Display for Attributes {
             write!(f, "{}", if self.0 & bit != 0 { letter } else { '-' })?;
         }
         Ok(())
+    }
+}
+
+/// What to record about a file [`Volume::write`] makes. Each file system uses
+/// the fields it has and ignores the others, so one set of options does for
+/// any disk.
+///
+/// * RS-DOS records a [file type](WriteOptions::file_type) and whether the file
+///   is [ASCII](WriteOptions::ascii).
+/// * OS-9 records [attributes](WriteOptions::attributes), an
+///   [owner](WriteOptions::owner) and a [date](WriteOptions::when).
+///
+/// ```
+/// use coco_disk::{Attributes, FileType, WriteOptions};
+///
+/// // A BASIC program saved as text, for an RS-DOS disk:
+/// let basic = WriteOptions::rsdos(FileType::Basic, true);
+/// // A file its owner can read, write and execute, and the public read:
+/// let program = WriteOptions::new().attributes(Attributes::from_byte(0x0F));
+/// assert_eq!(basic.file_type, FileType::Basic);
+/// assert_eq!(program.attributes.to_string(), "----rewr");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriteOptions {
+    /// RS-DOS: BASIC program, data, machine code or text.
+    pub file_type: FileType,
+    /// RS-DOS: marked as ASCII (not binary or tokenised BASIC).
+    pub ascii: bool,
+    /// OS-9: who may read, write and execute the file.
+    pub attributes: Attributes,
+    /// OS-9: the user number of the file's owner.
+    pub owner: u16,
+    /// OS-9: the date and time recorded as when the file was made and last
+    /// changed (the library has no clock). `None` leaves the dates unset
+    /// (zeros, which OS-9 shows as no date).
+    pub when: Option<Timestamp>,
+}
+
+impl Default for WriteOptions {
+    /// An RS-DOS binary data file; on OS-9 a file its owner may read and write
+    /// and the public read (`----r-wr`, which a shell redirection makes), owned
+    /// by user 0, with no date.
+    fn default() -> Self {
+        Self {
+            file_type: FileType::Data,
+            ascii: false,
+            attributes: Attributes::from_byte(0x0B),
+            owner: 0,
+            when: None,
+        }
+    }
+}
+
+impl WriteOptions {
+    /// The defaults: see [`WriteOptions::default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For an RS-DOS disk: this file type and ASCII flag.
+    pub fn rsdos(file_type: FileType, ascii: bool) -> Self {
+        Self {
+            file_type,
+            ascii,
+            ..Self::default()
+        }
+    }
+
+    /// Set the RS-DOS file type.
+    pub fn file_type(mut self, file_type: FileType) -> Self {
+        self.file_type = file_type;
+        self
+    }
+
+    /// Set the RS-DOS ASCII flag.
+    pub fn ascii(mut self, ascii: bool) -> Self {
+        self.ascii = ascii;
+        self
+    }
+
+    /// Set the OS-9 attributes.
+    pub fn attributes(mut self, attributes: Attributes) -> Self {
+        self.attributes = attributes;
+        self
+    }
+
+    /// Set the OS-9 owner.
+    pub fn owner(mut self, owner: u16) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// Set the OS-9 dates.
+    pub fn when(mut self, when: Timestamp) -> Self {
+        self.when = Some(when);
+        self
     }
 }
 
@@ -651,10 +749,10 @@ impl Volume {
     /// joined by `/`. Fails if the disk has no file system this can check.
     ///
     /// ```
-    /// use coco_disk::{Container, FileType, Layout, SectorUse, Volume};
+    /// use coco_disk::{Container, FileType, Layout, SectorUse, Volume, WriteOptions};
     ///
     /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
-    /// vol.write("HI.TXT", FileType::Text, true, b"hello")?;
+    /// vol.write("HI.TXT", b"hello", &WriteOptions::rsdos(FileType::Text, true))?;
     /// let map = vol.sector_map()?;
     /// let at = |track: usize, sector: usize| track * 18 + sector - 1;
     /// assert_eq!(map[at(17, 2)], SectorUse::System); // the FAT
@@ -692,10 +790,10 @@ impl Volume {
     /// space there is, and are reported by [`Volume::validate_strict`].
     ///
     /// ```
-    /// use coco_disk::{Container, FileType, Layout, Volume};
+    /// use coco_disk::{Container, FileType, Layout, Volume, WriteOptions};
     ///
     /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
-    /// vol.write("HI.TXT", FileType::Text, true, b"hello")?;
+    /// vol.write("HI.TXT", b"hello", &WriteOptions::rsdos(FileType::Text, true))?;
     /// for problem in vol.validate()? {
     ///     println!("{problem}"); // e.g. "granule 12 is marked free but belongs to file HI.TXT"
     /// }
@@ -733,9 +831,6 @@ impl Volume {
     /// (Double-sided and 80-track RS-DOS disks can be read but not yet
     /// changed.)
     fn writable(&self) -> Result<(u32, rsdos::Usable)> {
-        if self.fs == FileSystem::Os9 {
-            return Err(Error::Unsupported("changing OS-9 disks (not yet)".into()));
-        }
         self.rsdos()?;
         if self.image.sides() != 1 || self.granules > rsdos::MAX_WRITABLE_GRANULES {
             return Err(Error::Unsupported(
@@ -765,37 +860,42 @@ impl Volume {
     /// `:`, `/`, `\`, `*`, `?` and `"` aren't allowed, nor a space at the
     /// start or end of the name or extension.
     pub fn check_name(&self, name: impl AsRef<[u8]>) -> Result<()> {
+        if self.fs == FileSystem::Os9 {
+            return os9_write::check_name(&self.path(name.as_ref()));
+        }
         names::split_new(&self.path(name.as_ref())).map(|_| ())
     }
 
-    /// Write a file. `file_type` and `ascii` are what the directory
-    /// records: a BASIC program is `(FileType::Basic, false)`, or
-    /// `(FileType::Basic, true)` if saved as text; data files are
-    /// `(FileType::Data, true)` for ASCII data, machine code
-    /// `(FileType::MachineCode, false)`.
+    /// Write a file. [`WriteOptions`] say what to record about it: on RS-DOS
+    /// a BASIC program is `WriteOptions::rsdos(FileType::Basic, false)`, or
+    /// `(FileType::Basic, true)` if saved as text; ASCII data is
+    /// `(FileType::Data, true)`, machine code `(FileType::MachineCode, false)`.
     ///
     /// If a file of that name is already there this fails with
     /// [`Error::AlreadyExists`], unless [`Volume::set_overwrite`] is on;
-    /// then it's replaced (its granules freed first, so a file that only
-    /// fits once the old one is gone still fits), as SAVE does.
+    /// then it's replaced (its space freed first, so a file that only fits
+    /// once the old one is gone still fits). On RS-DOS, as SAVE does, the
+    /// replacement keeps the file's directory slot; on OS-9, where nothing
+    /// replaces a file in place, it is deleted and written again.
     ///
-    /// Space is chosen as Disk BASIC chooses it: granules spread out from
-    /// the directory track. Like the real thing, a file always ends in a
-    /// sector holding fewer than 256 bytes of it, so one of an exact
+    /// Space is chosen as the real system chooses it. RS-DOS: granules spread
+    /// out from the directory track. Like the real thing, a file always ends in
+    /// a sector holding fewer than 256 bytes of it, so one of an exact
     /// multiple of 256 bytes takes a sector more, and an empty file takes
     /// a granule. The unused rest of a file's last sector keeps whatever
     /// it held (all `$FF` on a new disk).
     ///
     /// ```
-    /// use coco_disk::{Container, Error, FileType, Layout, Volume};
+    /// use coco_disk::{Container, Error, FileType, Layout, Volume, WriteOptions};
     ///
     /// let mut vol = Volume::format(Layout::RsDos35, Container::Raw)?;
-    /// vol.write("NOTES.TXT", FileType::Text, true, b"first")?;
+    /// let text = WriteOptions::rsdos(FileType::Text, true);
+    /// vol.write("NOTES.TXT", b"first", &text)?;
     /// // A second write of the same name is refused, until allowed:
-    /// let again = vol.write("NOTES.TXT", FileType::Text, true, b"second");
+    /// let again = vol.write("NOTES.TXT", b"second", &text);
     /// assert!(matches!(again, Err(Error::AlreadyExists(_))));
     /// vol.set_overwrite(true);
-    /// vol.write("NOTES.TXT", FileType::Text, true, b"second")?;
+    /// vol.write("NOTES.TXT", b"second", &text)?;
     /// assert_eq!(vol.read("NOTES.TXT")?, b"second");
     /// assert_eq!(vol.free_granules()?, 67);
     /// # Ok::<(), Error>(())
@@ -803,17 +903,26 @@ impl Volume {
     pub fn write(
         &mut self,
         path: impl AsRef<[u8]>,
-        file_type: FileType,
-        ascii: bool,
         data: &[u8],
+        options: &WriteOptions,
     ) -> Result<()> {
+        if self.fs == FileSystem::Os9 {
+            let plan = os9_write::plan_write(
+                &self.os9()?,
+                &self.path(path.as_ref()),
+                data,
+                &os9_new(options),
+                self.overwrite,
+            )?;
+            return plan.apply(&mut self.image);
+        }
         let (granules, usable) = self.writable()?;
         let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
         let file = rsdos::NewFile {
             name,
             ext,
-            file_type: file_type.to_byte(),
-            ascii: if ascii { 0xFF } else { 0x00 },
+            file_type: options.file_type.to_byte(),
+            ascii: if options.ascii { 0xFF } else { 0x00 },
             data,
         };
         rsdos::plan_write(&self.image, granules, &usable, &file, self.overwrite)?
@@ -825,6 +934,9 @@ impl Volume {
     /// name, a file in the way, ...) are errors, as `write` would give
     /// them.
     pub fn fits(&self, path: impl AsRef<[u8]>, len: usize) -> Result<bool> {
+        if self.fs == FileSystem::Os9 {
+            return os9_write::fits(&self.os9()?, &self.path(path.as_ref()), len, self.overwrite);
+        }
         let (granules, usable) = self.writable()?;
         let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
         let file = rsdos::NewFile {
@@ -852,6 +964,10 @@ impl Volume {
     /// (which [`Volume::validate`] will report once the file that claims it
     /// is deleted too), so nothing is lost but a little space.
     pub fn delete(&mut self, path: impl AsRef<[u8]>) -> Result<()> {
+        if self.fs == FileSystem::Os9 {
+            let plan = os9_write::plan_delete(&self.os9()?, &self.path(path.as_ref()))?;
+            return plan.apply(&mut self.image);
+        }
         let (granules, _) = self.writable()?;
         let (name, ext) = names::split(&self.path(path.as_ref()))?;
         rsdos::plan_delete(&self.image, granules, &name, &ext)?.apply(&mut self.image)
@@ -860,11 +976,68 @@ impl Volume {
     /// Give a file the name `new_name`. Fails with
     /// [`Error::AlreadyExists`] if another file has that name.
     pub fn rename(&mut self, path: impl AsRef<[u8]>, new_name: impl AsRef<[u8]>) -> Result<()> {
+        if self.fs == FileSystem::Os9 {
+            let plan = os9_write::plan_rename(
+                &self.os9()?,
+                &self.path(path.as_ref()),
+                &self.path(new_name.as_ref()),
+            )?;
+            return plan.apply(&mut self.image);
+        }
         let (granules, _) = self.writable()?;
         let old = names::split(&self.path(path.as_ref()))?;
         let new = names::split_new(&self.path(new_name.as_ref()))?;
         rsdos::plan_rename(&self.image, granules, (&old.0, &old.1), (&new.0, &new.1))?
             .apply(&mut self.image)
+    }
+
+    /// Make a directory (OS-9 only; RS-DOS has none). The parent must
+    /// exist. The options' attributes (the directory bit is added), owner and
+    /// date are recorded.
+    pub fn make_dir(&mut self, path: impl AsRef<[u8]>, options: &WriteOptions) -> Result<()> {
+        if self.fs != FileSystem::Os9 {
+            return Err(Error::Unsupported(format!(
+                "directories on {} disks",
+                self.fs.name()
+            )));
+        }
+        let plan =
+            os9_write::plan_make_dir(&self.os9()?, &self.path(path.as_ref()), &os9_new(options))?;
+        plan.apply(&mut self.image)
+    }
+
+    /// Set the attributes of an OS-9 file or directory. A directory stays
+    /// a directory and a file a file.
+    pub fn set_attributes(&mut self, path: impl AsRef<[u8]>, attributes: Attributes) -> Result<()> {
+        if self.fs != FileSystem::Os9 {
+            return Err(Error::Unsupported(format!(
+                "attributes on {} disks",
+                self.fs.name()
+            )));
+        }
+        let plan = os9_write::plan_set_attributes(
+            &self.os9()?,
+            &self.path(path.as_ref()),
+            attributes.to_byte(),
+        )?;
+        plan.apply(&mut self.image)
+    }
+}
+
+/// What OS-9 records about a new file, from the options.
+fn os9_new(options: &WriteOptions) -> os9_write::New {
+    let (modified, created) = match options.when {
+        Some(t) => {
+            let y = (t.year - 1900) as u8;
+            ([y, t.month, t.day, t.hour, t.minute], [y, t.month, t.day])
+        }
+        None => ([0; 5], [0; 3]),
+    };
+    os9_write::New {
+        attributes: options.attributes.to_byte(),
+        owner: options.owner,
+        modified,
+        created,
     }
 }
 
@@ -976,9 +1149,18 @@ mod tests {
             let mut vol = Volume::format(layout, container).unwrap();
             assert_eq!(vol.image().to_bytes().len(), bytes);
             assert_eq!(vol.free_granules().unwrap(), granules);
-            vol.write("A.BAS", FileType::Basic, false, b"abc").unwrap();
-            vol.write("B.DAT", FileType::Data, true, &[7; 3000])
-                .unwrap();
+            vol.write(
+                "A.BAS",
+                b"abc",
+                &WriteOptions::rsdos(FileType::Basic, false),
+            )
+            .unwrap();
+            vol.write(
+                "B.DAT",
+                &[7; 3000],
+                &WriteOptions::rsdos(FileType::Data, true),
+            )
+            .unwrap();
             // Saved and opened again, it's the same RS-DOS disk.
             let again =
                 Volume::open(DiskImage::from_bytes(&vol.image().to_bytes()).unwrap()).unwrap();
@@ -1004,7 +1186,7 @@ mod tests {
         for bad in ["", "TOOLONGNAME.BAS", "A:B", "X.LONG", "A/B"] {
             assert!(
                 matches!(
-                    vol.write(bad, FileType::Data, true, b""),
+                    vol.write(bad, b"", &WriteOptions::rsdos(FileType::Data, true)),
                     Err(Error::BadName(_))
                 ),
                 "{bad}"
@@ -1013,11 +1195,28 @@ mod tests {
         }
         assert!(vol.check_name("good.txt").is_ok());
         // Lower case is a different name, unless asked.
-        vol.write("mixed.dat", FileType::Data, true, b"1").unwrap();
-        vol.write("MIXED.DAT", FileType::Data, true, b"2").unwrap();
+        vol.write(
+            "mixed.dat",
+            b"1",
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap();
+        vol.write(
+            "MIXED.DAT",
+            b"2",
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap();
         assert_eq!(vol.list("").unwrap().len(), 2);
         vol.set_auto_uppercase(true);
-        assert!(vol.write("mixed.dat", FileType::Data, true, b"3").is_err());
+        assert!(
+            vol.write(
+                "mixed.dat",
+                b"3",
+                &WriteOptions::rsdos(FileType::Data, true)
+            )
+            .is_err()
+        );
         assert_eq!(vol.read("mixed.dat").unwrap(), b"2");
         // Nothing was written by the refused calls.
         assert_eq!(vol.free_granules().unwrap(), 66);
@@ -1029,8 +1228,10 @@ mod tests {
         assert!(vol.fits("A.DAT", 68 * 2304 - 1).unwrap());
         assert!(!vol.fits("A.DAT", 68 * 2304).unwrap());
         assert!(vol.fits("BAD:NAME", 1).is_err());
-        vol.write("A.DAT", FileType::Data, true, b"aaa").unwrap();
-        vol.write("B.DAT", FileType::Data, true, b"bbb").unwrap();
+        vol.write("A.DAT", b"aaa", &WriteOptions::rsdos(FileType::Data, true))
+            .unwrap();
+        vol.write("B.DAT", b"bbb", &WriteOptions::rsdos(FileType::Data, true))
+            .unwrap();
         assert!(matches!(
             vol.rename("A.DAT", "B.DAT"),
             Err(Error::AlreadyExists(_))
@@ -1051,8 +1252,12 @@ mod tests {
         assert_eq!(vol.free_granules().unwrap(), free + 1);
         assert!(matches!(vol.delete("C.TXT"), Err(Error::NotFound(_))));
         // Fits once a big file's own space is counted as free.
-        vol.write("BIG.DAT", FileType::Data, true, &vec![0; 60 * 2304])
-            .unwrap();
+        vol.write(
+            "BIG.DAT",
+            &vec![0; 60 * 2304],
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap();
         assert!(!vol.fits("OTHER.DAT", 30 * 2304).unwrap());
         vol.set_overwrite(true);
         assert!(vol.fits("BIG.DAT", 66 * 2304).unwrap());
@@ -1067,7 +1272,7 @@ mod tests {
         assert_eq!(vol.file_system(), FileSystem::RsDos);
         assert!(vol.list("").unwrap().is_empty());
         assert!(matches!(
-            vol.write("B.TXT", FileType::Text, true, b"x"),
+            vol.write("B.TXT", b"x", &WriteOptions::rsdos(FileType::Text, true)),
             Err(Error::Unsupported(_))
         ));
         assert!(matches!(vol.delete("A.TXT"), Err(Error::Unsupported(_))));
@@ -1081,13 +1286,13 @@ mod tests {
         let mut vol = Volume::open(image).unwrap();
         assert_eq!(vol.file_system(), FileSystem::RsDos);
         assert!(matches!(
-            vol.write("B.TXT", FileType::Text, true, b"x"),
+            vol.write("B.TXT", b"x", &WriteOptions::rsdos(FileType::Text, true)),
             Err(Error::Unsupported(_))
         ));
         // A disk of no file system: no file calls at all.
         let mut raw = Volume::open_raw(DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap());
         assert!(matches!(
-            raw.write("A.TXT", FileType::Text, true, b"x"),
+            raw.write("A.TXT", b"x", &WriteOptions::rsdos(FileType::Text, true)),
             Err(Error::Unsupported(_))
         ));
     }
@@ -1162,13 +1367,6 @@ mod tests {
         assert!(matches!(vol.list("hello"), Err(Error::NotADirectory(_))));
         assert!(matches!(vol.read("hello/x"), Err(Error::NotADirectory(_))));
         assert!(matches!(vol.read("nope"), Err(Error::NotFound(_))));
-        // Not written yet.
-        let mut vol = os9_volume();
-        assert!(matches!(
-            vol.write("new", FileType::Data, false, b"x"),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(matches!(vol.delete("hello"), Err(Error::Unsupported(_))));
     }
 
     #[test]

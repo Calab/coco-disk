@@ -15,7 +15,7 @@
 //! text to ASCII). The disk is changed in memory, then saved. Keep a
 //! backup of any disk you care about.
 
-use coco_disk::{DiskImage, FileType, Volume};
+use coco_disk::{DiskImage, FileType, Volume, WriteOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // exists already, or the disk is full. A refused write changes
     // nothing: every change is all or nothing.
     // To replace an existing file, call `vol.set_overwrite(true)` first.
-    vol.write(name, file_type, ascii, &data)?;
+    vol.write(name, &data, &WriteOptions::rsdos(file_type, ascii))?;
 
     // Save: write the new image beside the old one, then swap it in, so
     // a crash part-way can't leave a half-written disk.

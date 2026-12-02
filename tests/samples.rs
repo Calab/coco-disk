@@ -106,7 +106,7 @@ fn samples_open_as_volumes() {
 /// is back as it was.
 #[test]
 fn samples_accept_changes() {
-    use coco_disk::{Error, FileSystem, FileType, Volume};
+    use coco_disk::{Error, FileSystem, FileType, Volume, WriteOptions};
     let mut changed = 0;
     for (name, bytes) in samples() {
         let Ok(image) = DiskImage::from_bytes(&bytes) else {
@@ -131,7 +131,11 @@ fn samples_accept_changes() {
         let sound = vol.validate().unwrap().is_empty();
         let free = vol.free_granules().unwrap();
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        match vol.write("ZZTEST.DAT", FileType::Data, false, &data) {
+        match vol.write(
+            "ZZTEST.DAT",
+            &data,
+            &WriteOptions::rsdos(FileType::Data, false),
+        ) {
             Ok(()) => {}
             Err(Error::Unsupported(_) | Error::DiskFull { .. } | Error::DirectoryFull) => {
                 println!("{name}: not changed");

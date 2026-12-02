@@ -765,7 +765,11 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
             path: path.clone(),
             dir: fd.is_dir(),
             links: u32::from(fd.links),
-            dated: fd.modified_time().is_some() && fd.created_time().is_some(),
+            // All zeros is no date at all, which is how a file made
+            // without a clock is left; only a date that is something else
+            // but not a date is odd.
+            dated: (fd.modified == [0; 5] && fd.created == [0; 3])
+                || (fd.modified_time().is_some() && fd.created_time().is_some()),
         });
         visited.insert(lsn, id);
         let damaged = |why: String| Problem::Damaged {
@@ -997,13 +1001,18 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
 mod tests {
     use super::*;
     use crate::image::Container;
-    use crate::volume::{FileType, Layout, Volume};
+    use crate::volume::{FileType, Layout, Volume, WriteOptions};
 
     fn disk() -> Volume {
         let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
-        vol.write("A.DAT", FileType::Data, true, &[1; 3000])
-            .unwrap(); // granules 32, 33
-        vol.write("B.DAT", FileType::Data, true, b"b").unwrap(); // 34
+        vol.write(
+            "A.DAT",
+            &[1; 3000],
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap(); // granules 32, 33
+        vol.write("B.DAT", b"b", &WriteOptions::rsdos(FileType::Data, true))
+            .unwrap(); // 34
         vol
     }
 
@@ -1024,7 +1033,9 @@ mod tests {
         // Nor does a 40-track disk, whose FAT Disk BASIC wrote back as 68
         // granules and zeros.
         let mut forty = Volume::format(Layout::RsDos40, Container::Raw).unwrap();
-        forty.write("A.DAT", FileType::Data, true, b"a").unwrap();
+        forty
+            .write("A.DAT", b"a", &WriteOptions::rsdos(FileType::Data, true))
+            .unwrap();
         assert!(forty.validate().unwrap().is_empty());
     }
 
@@ -1443,8 +1454,12 @@ mod tests {
     /// last with 3 of its 9 sectors used).
     fn dmk_rsdos() -> DiskImage {
         let mut vol = Volume::format(Layout::RsDos35, Container::Dmk).unwrap();
-        vol.write("A.DAT", FileType::Data, true, &[1; 3000])
-            .unwrap();
+        vol.write(
+            "A.DAT",
+            &[1; 3000],
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap();
         vol.into_image()
     }
 
@@ -1625,8 +1640,12 @@ mod tests {
 
     fn raw_rsdos() -> DiskImage {
         let mut vol = Volume::format(Layout::RsDos35, Container::Raw).unwrap();
-        vol.write("A.DAT", FileType::Data, true, b"some text\r")
-            .unwrap();
+        vol.write(
+            "A.DAT",
+            b"some text\r",
+            &WriteOptions::rsdos(FileType::Data, true),
+        )
+        .unwrap();
         vol.into_image()
     }
 
