@@ -180,6 +180,104 @@
 //! bytes used in the last sector. Two files can have the same name; Disk
 //! BASIC finds the first.
 //!
+//! ## DragonDOS
+//! The Dragon 32 and 64's disk system. Facts found by running the real
+//! DragonDOS ROMs (1.0, 1.1c, 1.2a, 4.0 and 4.2, all of which gave the same
+//! disk for the same commands) in XRoar, and by reading Toolshed's
+//! `libdragondos`, which follows the 1.0 ROM.
+//!
+//! * **Geometry**: 256-byte sectors, 18 a track a side; logical sector
+//!   numbers (LSNs) go cylinder by cylinder, side 0 then side 1, so the
+//!   image's sector index is the LSN. A 40-track single-sided disk has 720.
+//!   A double-sided disk counts 36 sectors a track.
+//! * **The directory track** is track 20 (LSN 360 on a single-sided disk) and
+//!   **track 16 holds a copy of it**: the real DSKINIT writes both, and every
+//!   change the ROM makes to the allocation bitmap or directory is made to
+//!   both (checked by comparing the two tracks after a `SAVE`). Reading uses
+//!   the directory track and falls back to the copy for a sector that can't be
+//!   read. Both tracks are marked in use in the bitmap.
+//! * **Directory track sectors**: the first two are the **allocation bitmap**,
+//!   the next sixteen the directory. A set bit in the bitmap is a free sector
+//!   (the opposite of OS-9), bit *n* mod 8 of byte *n* / 8 for LSN *n*; the
+//!   first sector covers LSNs 0 to 1439 in its first 180 bytes. Its last four
+//!   bytes ($FC to $FF) are the number of tracks, the sectors a track (18, or
+//!   36 double-sided), and the complement of each; that is how a DragonDOS
+//!   disk is recognised.
+//! * **Directory entries** are 25 bytes, ten to a sector, 160 in all:
+//!   flags, then in a header entry the name (8 bytes) and extension (3),
+//!   left-justified and **filled with zero bytes**, and four extents; in a
+//!   continuation entry seven extents (and two unused bytes); and a last
+//!   byte. An extent is a 16-bit big-endian LSN and a one-byte count of
+//!   sectors. Flags: $80 deleted, $20 continued (the last byte is the slot of
+//!   the next entry), $08 the end of the directory (this and every later
+//!   entry is unused), $02 protected, $01 a continuation entry. A file's last
+//!   entry holds the number of bytes in its last sector (0 means all 256).
+//!   An unused entry is $89 (deleted, end, continuation) at the end of a
+//!   directory the real DSKINIT makes; $88 does as well.
+//! * **Names** are up to 8 of `A-Z`, `0-9` and `-`, then `.` or `/` and up to
+//!   3 more; lower case is made upper case.
+//! * **Files hold no type in the directory**; a BASIC or machine-code file
+//!   starts with a nine-byte header in its data: `$55`, a type (1 BASIC, 2
+//!   machine code), the load address, the length and the execution address
+//!   (16 bits each, big-endian) and `$AA`. The machine treats it as part of the
+//!   file, and so does this crate: it reads the header for display only.
+//! * A file may begin in LSN 0, the boot sector: the SDCX disk keeps
+//!   `SDCX.BAS` there.
+//! * **`DSKINIT`** fills every sector with $E5 (not $FF as DSKINI does on
+//!   RS-DOS), then writes the directory track and its copy.
+//! ## What DragonDOS does when it writes
+//! Found by replaying random changes (`CREATE`, `SAVE`, `KILL`, `RENAME`,
+//! `PROTECT`) on the real ROMs in XRoar and comparing the directory track
+//! (and its copy) with this crate's, until they were identical: the writer
+//! follows Toolshed's transcription of the DragonDOS 1.0 routines, with one
+//! correction (below). DragonDOS 1.0, 1.1c, 4.0 and 4.2 write the same disks;
+//! **1.2a does not** (a `KILL` of a file with a continuation entry deletes
+//! only its first entry, and `PROTECT ON` has no effect), so it is not
+//! followed.
+//!
+//! * **A new file** takes the first entry that is marked deleted (which an
+//!   unused entry at the end of the directory is too); the entry is cleared
+//!   and given the name. A file of no bytes is that entry and no extents.
+//! * **Where its sectors go**: the allocator takes a *run* of free sectors,
+//!   at most 255 and not past the end of a bitmap sector. With no sector in
+//!   mind to continue from: going from the directory track towards track 0, the
+//!   first track whose first sector is free, if the first sector of the next
+//!   track out is free too (then it is that next one), else the lowest such
+//!   track; failing that, going from the directory track to the end of the disk;
+//!   failing that, the longest run of bytes in the bitmap. The first file on a
+//!   blank disk is on track 18 (LSN 324); a second goes to LSN 252, and so on
+//!   down the disk. When a file needs more sectors than a run gave it, the
+//!   sector after its last extent is tried first, so it continues in place
+//!   if that is free (a new extent when the old one has 255 sectors), and
+//!   otherwise anywhere by the same rules. Sectors taken and not needed are given
+//!   back.
+//! * **Extents and entries**: each run is an extent (a header entry holds 4;
+//!   a continuation 7, taken from the first deleted entry after slot 0, with
+//!   the file's last entry marked continued and holding the next slot). The
+//!   last byte of a file's last entry is its length modulo 256.
+//! * **Writing a name that is there** (a `CREATE` or `SAVE` onto it): **the old
+//!   file becomes `NAME.BAK`**, and the new file is made. Any `NAME.BAK` is
+//!   deleted first, *even if `NAME.EXT` isn't there* (so `NAME.BAK` is also
+//!   the name that is deleted when `NAME.BAK` itself is written again).
+//!   [`Volume::set_overwrite`](crate::Volume::set_overwrite) turns this on; with it off
+//!   this crate refuses a name that is there and, unlike the ROM, leaves a
+//!   `NAME.BAK` alone when `NAME.EXT` isn't.
+//! * **`KILL`** marks each entry of the file `$81` (deleted and
+//!   continuation: the name stays, never found again) and frees its sectors;
+//!   **`RENAME`** overwrites the 8 + 3 name bytes; **`PROTECT ON`** sets
+//!   flag $02 and **`PROTECT OFF`** clears it. A protected file can't be
+//!   killed, renamed or written over (`?PT ERROR`) and nothing changes.
+//! * **A disk or directory too full**: the ROM makes the file's entry
+//!   first, then runs out, and leaves the entry with the sectors it got; this
+//!   crate checks first and changes nothing. The 161st file isn't made.
+//! * Every change to the bitmap or the directory is made to the copy on
+//!   track 16 too.
+//! * **Past about 100 entries the ROM's own buffer handling goes wrong**
+//!   (Toolshed's notes list such bugs): in a run that made 160 files the ROM
+//!   left entries empty and others turned into end markers. Replays match the
+//!   ROM up to 100 entries and a disk filled to the last sector; this crate
+//!   does not copy the bugs.
+//!
 //! ## What OS-9's `format` makes
 //! The real Tandy Level 1 `format` (`format /d1 R "name"`, answers piped
 //! in) was run in XRoar on a 35-track single-sided disk, and this crate's

@@ -2,16 +2,17 @@
 
 A Rust library for TRS-80 Color Computer (and Dragon) disk images: raw
 `.DSK`, JVC, VDK and DMK files, and the files on them under **RS-DOS**
-(Disk BASIC) and **OS-9** (RBF, floppy and hard disk images). No
-dependencies.
+(Disk BASIC), **OS-9** (RBF, floppy and hard disk images) and
+**DragonDOS**. No dependencies.
 
 It behaves like the real machines: new files get their sectors the way
-Disk BASIC and OS-9 choose them, and disks it writes have been checked
-in XRoar against the real Disk BASIC ROM and the real OS-9 (sector for
-sector against what they write, DMK tracks included).
+Disk BASIC, OS-9 and DragonDOS choose them, and disks it writes have been
+checked in XRoar against the real Disk BASIC ROM, the real OS-9 and the
+real DragonDOS ROMs (sector for sector against what they write, DMK
+tracks included).
 
-**Status:** work in progress, not yet published. RS-DOS and OS-9 are
-done; DragonDOS is next. The API may still change before 1.0. Needs Rust
+**Status:** work in progress, not yet published. RS-DOS, OS-9 and
+DragonDOS are done. The API may still change before 1.0. Needs Rust
 1.88 or later.
 
 > **Warning:** use at your own risk. There is no warranty. You are
@@ -60,15 +61,17 @@ dates, and `/`-separated directories), and any problems found on the disk.
 
 ## What it does
 
-`Volume` is the main type. For both file systems it can:
+`Volume` is the main type. For every file system it can:
 
 - list directories, read files (all or a byte range), write, rename and
   delete files;
-- on OS-9, make directories and set attributes, owners and dates;
+- on OS-9, make directories and set attributes, owners and dates; on
+  DragonDOS, protect and unprotect files;
 - check a name before using it, and say whether a file would fit;
 - format blank disks: RS-DOS with 35 or 40 tracks; OS-9 with 35 or 40
   tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
-  of up to 524,280 sectors, in any container;
+  of up to 524,280 sectors; DragonDOS with 40 tracks single-sided; in any
+  container;
 - validate a disk and say what every sector holds (`validate()` reports
   what would lose data; `validate_strict()` reports every irregularity,
   with copy-protected disks and the usual oddities of real disks graded
@@ -78,11 +81,11 @@ dates, and `/`-separated directories), and any problems found on the disk.
 `DiskImage` gives sector-by-sector access for anything else, and handles
 the containers: raw, JVC (with its header), VDK, and DMK, which is kept
 lossless (sector tables, CRCs, protected tracks) and can be written with
-the CRC recalculated, kept or set. **DragonDOS** and **FLEX** disks are
-recognised, and give sector access only.
+the CRC recalculated, kept or set. **FLEX** disks are recognised, and give
+sector access only.
 
-Not covered: DragonDOS files (planned), FLEX, HFE and the GIMIX native
-formats, writing double-sided or 80-track RS-DOS disks (they can be read),
+Not covered: FLEX, HFE and the GIMIX native formats, writing
+double-sided or 80-track RS-DOS and DragonDOS disks (they can be read),
 OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
 OS-9 Level 2 allocation (disks from them are read and checked, but writes
 follow what OS-9 Level 1 does).
@@ -123,9 +126,9 @@ they write, and details found on real disks.
 `cargo test` runs the built-in tests. The tests in `tests/samples.rs`
 also read real disk images from `samples/`. Those images are
 copyrighted, so they aren't in the repository, and a missing folder is
-skipped. The tests in `tests/xroar.rs` and `tests/os9_oracle.rs` replay
-random changes on the real Disk BASIC and OS-9 running in XRoar and
-compare the disks; they need XRoar, its ROMs and some tools that aren't
+skipped. The tests in `tests/xroar.rs`, `tests/os9_oracle.rs` and
+`tests/dragondos_oracle.rs` replay random changes on the real Disk BASIC,
+OS-9 and DragonDOS running in XRoar and compare the disks; they need XRoar, its ROMs and some tools that aren't
 in the repository, so they are ignored unless asked for.
 
 ## Support

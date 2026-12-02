@@ -67,8 +67,12 @@ pub enum Error {
     TooFragmented(String),
     /// Only an empty directory can be deleted.
     DirectoryNotEmpty(String),
-    /// The directory has no room for another entry (RS-DOS holds 72).
+    /// The directory has no room for another entry (RS-DOS holds 72, DragonDOS
+    /// 160).
     DirectoryFull,
+    /// DragonDOS: the file is protected, so it can't be changed, replaced,
+    /// renamed or deleted until it is unprotected.
+    Protected(String),
     /// The image can't be changed that way (e.g. a VDK file can't hold
     /// more than 255 tracks); the text says why.
     NotRepresentable(String),
@@ -114,6 +118,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::DirectoryNotEmpty(name) => write!(f, "{name} is not empty"),
+            Error::Protected(name) => write!(f, "{name} is protected"),
             Error::NotRepresentable(why) => write!(f, "can't be stored that way: {why}"),
         }
     }

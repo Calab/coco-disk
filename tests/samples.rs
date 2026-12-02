@@ -537,3 +537,71 @@ fn samples_strict_validation() {
     assert_eq!(disks("OS-9 link counts not kept (0)"), 48);
     assert!(disks("OS-9 file dates that aren't dates") >= 4);
 }
+
+/// The DragonDOS samples read as Toolshed's `dgndos` reads them (names, sizes
+/// and free space were compared by hand) and are sound.
+#[test]
+fn dragondos_samples_read_and_validate() {
+    use coco_disk::{FileSystem, Oddity, Problem, Volume};
+    let mut seen = 0;
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let Ok(vol) = Volume::open(image) else {
+            continue;
+        };
+        if vol.file_system() != FileSystem::DragonDos {
+            continue;
+        }
+        seen += 1;
+        let list = vol.list("").unwrap();
+        let shown: Vec<(String, u32)> = list.iter().map(|e| (e.name_text(), e.size)).collect();
+        println!(
+            "{name}: {shown:?}, {} bytes free",
+            vol.free_bytes().unwrap()
+        );
+        for e in &list {
+            assert!(!e.damaged, "{name}: {}", e.name_text());
+            assert_eq!(vol.read(&e.name).unwrap().len() as u32, e.size);
+        }
+        // (nyan-dragon.dsk was made by a tool that never wrote the copy of the
+        // directory track, so track 16 is still the format's fill: an
+        // irregularity, which the real DragonDOS doesn't mind.)
+        let problems: Vec<_> = vol
+            .validate_strict()
+            .unwrap()
+            .into_iter()
+            .filter(|p| {
+                !matches!(
+                    p,
+                    Problem::Odd {
+                        oddity: Oddity::DirectoryCopyDiffers,
+                        ..
+                    }
+                )
+            })
+            // (sdcx.vdk marks LSN 2 in use with no file there: boot code.)
+            .filter(|p| {
+                !(name.ends_with("sdcx.vdk")
+                    && *p == Problem::SectorsUnowned { first: 2, count: 1 })
+            })
+            .collect();
+        assert_eq!(problems, [], "{name}");
+        assert!(vol.validate().unwrap().is_empty(), "{name}");
+        if name.ends_with("nyan-dragon.dsk") {
+            assert_eq!(shown, [("DEMO.BIN".to_string(), 7185)]);
+            assert_eq!(vol.free_bytes().unwrap(), 167_680);
+        }
+        if name.ends_with("SETUP.VDK") {
+            assert_eq!(shown.len(), 4);
+            assert_eq!(shown[3], ("FIRMWARE.BIN".to_string(), 23_819));
+            assert_eq!(vol.free_bytes().unwrap(), 148_480);
+        }
+        if name.ends_with("sdcx.vdk") {
+            assert_eq!(shown[1], ("SDCX.BAS".to_string(), 44)); // in LSN 0, the boot sector
+            assert_eq!(vol.free_bytes().unwrap(), 166_912);
+        }
+    }
+    println!("{seen} DragonDOS samples");
+}

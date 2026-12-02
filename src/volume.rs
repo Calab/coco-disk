@@ -4,6 +4,8 @@
 use std::ops::Range;
 
 use crate::check::{self, Problem, SectorUse, Severity};
+use crate::dragondos::{self, DragonDos};
+use crate::dragondos_write;
 use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
@@ -19,7 +21,7 @@ use crate::timestamp::Timestamp;
 /// |---|---|
 /// | [`RsDos`](FileSystem::RsDos) | Disk BASIC |
 /// | [`Os9`](FileSystem::Os9) | OS-9: read now, write soon |
-/// | [`DragonDos`](FileSystem::DragonDos) | Recognised, but sectors only so far |
+/// | [`DragonDos`](FileSystem::DragonDos) | DragonDOS |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileSystem {
@@ -28,8 +30,8 @@ pub enum FileSystem {
     /// OS-9 (RBF), as on the Color Computer (Level 1, Level 2, NitrOS-9).
     /// Files can be listed and read; changing them comes later.
     Os9,
-    /// DragonDOS, recognised but not supported yet: like
-    /// [`FileSystem::Os9`].
+    /// DragonDOS, the Dragon 32/64's disk system: a directory of 160 files on
+    /// track 20 (mirrored on track 16), no subdirectories.
     DragonDos,
     /// No file system this crate knows (or none at all): only the image's
     /// sectors can be used, and the file calls give [`Error::Unsupported`].
@@ -70,18 +72,23 @@ impl FileSystem {
     /// assert!(can.files && !can.directories);
     /// assert_eq!(can.max_entries, Some(72));
     /// assert!(FileSystem::Os9.features().directories);
-    /// assert!(!FileSystem::DragonDos.features().files); // recognised, not supported
+    /// assert_eq!(FileSystem::DragonDos.features().max_entries, Some(160));
     /// ```
     pub fn features(self) -> Features {
         let os9 = self == FileSystem::Os9;
+        let dragon = self == FileSystem::DragonDos;
         Features {
-            files: self == FileSystem::RsDos || os9,
+            files: self == FileSystem::RsDos || os9 || dragon,
             directories: os9,
-            locking: false,
+            locking: dragon,
             dates: os9,
             volume_name: os9,
             attributes: os9,
-            max_entries: (self == FileSystem::RsDos).then_some(72),
+            max_entries: match self {
+                FileSystem::RsDos => Some(72),
+                FileSystem::DragonDos => Some(160),
+                _ => None,
+            },
         }
     }
 
@@ -118,6 +125,8 @@ pub enum Layout {
     Os9Ds40,
     /// OS-9, 80 tracks, two sides: 2,880 sectors.
     Os9Ds80,
+    /// DragonDOS on 40 tracks, one side: 720 sectors, 184,320 bytes.
+    DragonDos40,
     /// An OS-9 hard disk image of this many sectors of 256 bytes (a multiple
     /// of 18, and no more than 524,280, the most a bitmap with a bit for each
     /// sector can map). Hard disk images are raw: only [`Container::Raw`]
@@ -130,6 +139,7 @@ impl Layout {
     pub fn file_system(self) -> FileSystem {
         match self {
             Layout::RsDos35 | Layout::RsDos40 => FileSystem::RsDos,
+            Layout::DragonDos40 => FileSystem::DragonDos,
             _ => FileSystem::Os9,
         }
     }
@@ -139,7 +149,7 @@ impl Layout {
     pub fn tracks(self) -> u32 {
         match self {
             Layout::RsDos35 | Layout::Os9Ss35 => 35,
-            Layout::RsDos40 | Layout::Os9Ss40 | Layout::Os9Ds40 => 40,
+            Layout::RsDos40 | Layout::Os9Ss40 | Layout::Os9Ds40 | Layout::DragonDos40 => 40,
             Layout::Os9Ds80 => 80,
             Layout::Os9HardDisk(sectors) => sectors / 18,
         }
@@ -443,6 +453,14 @@ pub struct DirEntry {
     pub created: Option<Timestamp>,
     /// OS-9 only: the sector of its file descriptor.
     pub descriptor: Option<u32>,
+    /// DragonDOS only: protected (locked) against writing and deleting.
+    pub locked: Option<bool>,
+    /// DragonDOS only: the load address in the 9-byte header a BASIC or
+    /// machine-code file starts with (the machine treats the header as part
+    /// of the file; this only reads it).
+    pub load_address: Option<u16>,
+    /// DragonDOS only: the execution address in that header.
+    pub exec_address: Option<u16>,
     /// The file system's records for it don't add up, so reading it will
     /// fail (and `size` is only what could be followed).
     pub damaged: bool,
@@ -598,6 +616,8 @@ impl Volume {
         let mut image = DiskImage::new(container, layout.tracks(), layout.sides(), 18, 256)?;
         if layout.file_system() == FileSystem::Os9 {
             os9_format::format(&mut image, options, hard)?;
+        } else if layout.file_system() == FileSystem::DragonDos {
+            dragondos::format(&mut image)?;
         } else {
             rsdos::format(&mut image);
         }
@@ -655,6 +675,45 @@ impl Volume {
         }
     }
 
+    fn dragon(&self) -> Result<DragonDos<'_>> {
+        if self.fs == FileSystem::DragonDos {
+            DragonDos::open(&self.image)
+        } else {
+            Err(self.no_files())
+        }
+    }
+
+    /// A DragonDOS entry's listing.
+    fn dragon_entry(dd: &DragonDos<'_>, e: &dragondos::Entry) -> DirEntry {
+        let chain = dd.chain(e);
+        let header = chain
+            .extents
+            .first()
+            .and_then(|x| dd.sector(x.lsn).ok())
+            .and_then(|b| dragondos::header(&b));
+        DirEntry {
+            name: e.file_name(),
+            kind: EntryKind::File,
+            size: chain.size(),
+            sectors: chain.sectors(),
+            file_type: header.and_then(|h| match h.kind {
+                1 => Some(FileType::Basic),
+                2 => Some(FileType::MachineCode),
+                _ => None,
+            }),
+            ascii: None,
+            attributes: None,
+            owner: None,
+            modified: None,
+            created: None,
+            descriptor: None,
+            locked: Some(e.is_protected()),
+            load_address: header.map(|h| h.load),
+            exec_address: header.map(|h| h.exec),
+            damaged: chain.fault,
+        }
+    }
+
     /// The error for a file call on a disk with no file system we can use.
     fn no_files(&self) -> Error {
         Error::Unsupported(format!("files on {} disks", self.fs.name()))
@@ -689,6 +748,7 @@ impl Volume {
                 let os9 = self.os9()?;
                 Ok(os9.free_clusters()? * os9.lsn0.cluster)
             }
+            FileSystem::DragonDos => self.dragon()?.free_sectors(),
             _ => Ok(self.free_granules()? * 9),
         }
     }
@@ -697,7 +757,7 @@ impl Volume {
     /// granule).
     pub fn free_bytes(&self) -> Result<u32> {
         match self.fs {
-            FileSystem::Os9 => Ok(self.free_sectors()? * 256),
+            FileSystem::Os9 | FileSystem::DragonDos => Ok(self.free_sectors()? * 256),
             _ => Ok(self.free_granules()? * GRANULE_BYTES as u32),
         }
     }
@@ -716,6 +776,9 @@ impl Volume {
             modified: None,
             created: None,
             descriptor: None,
+            locked: None,
+            load_address: None,
+            exec_address: None,
             damaged: extent.chain.fault.is_some(),
         }
     }
@@ -735,6 +798,9 @@ impl Volume {
             modified: None,
             created: None,
             descriptor: Some(descriptor),
+            locked: None,
+            load_address: None,
+            exec_address: None,
             damaged: true,
         };
         if let Ok(fd) = fd {
@@ -780,7 +846,18 @@ impl Volume {
                 .collect());
         }
         if !dir.as_ref().is_empty() {
-            return Err(Error::Unsupported("directories on RS-DOS disks".into()));
+            return Err(Error::Unsupported(format!(
+                "directories on {} disks",
+                self.fs.name()
+            )));
+        }
+        if self.fs == FileSystem::DragonDos {
+            let dd = self.dragon()?;
+            return Ok(dd
+                .entries()?
+                .iter()
+                .map(|e| Self::dragon_entry(&dd, e))
+                .collect());
         }
         let fs = self.rsdos()?;
         Ok(fs
@@ -798,6 +875,11 @@ impl Volume {
             let (name, fd) = os9.lookup_named(path.as_ref())?;
             let lsn = fd.lsn;
             return Ok(Self::os9_entry(&os9, name, Ok(fd), lsn));
+        }
+        if self.fs == FileSystem::DragonDos {
+            let dd = self.dragon()?;
+            let (name, ext) = dragondos::parse_name(path.as_ref())?;
+            return Ok(Self::dragon_entry(&dd, &dd.find(&name, &ext)?));
         }
         let fs = self.rsdos()?;
         let e = fs.find(&self.path(path.as_ref()))?;
@@ -821,6 +903,11 @@ impl Volume {
                 ));
             }
             return os9.read(&fd);
+        }
+        if self.fs == FileSystem::DragonDos {
+            let dd = self.dragon()?;
+            let (name, ext) = dragondos::parse_name(path.as_ref())?;
+            return dd.read(&dd.find(&name, &ext)?);
         }
         let fs = self.rsdos()?;
         let e = fs.find(&self.path(path.as_ref()))?;
@@ -859,6 +946,9 @@ impl Volume {
     pub fn sector_map(&self) -> Result<Vec<SectorUse>> {
         if self.fs == FileSystem::Os9 {
             return Ok(check::os9(&self.image)?.0);
+        }
+        if self.fs == FileSystem::DragonDos {
+            return Ok(check::dragondos(&self.image)?.0);
         }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.0)
@@ -915,6 +1005,9 @@ impl Volume {
         if self.fs == FileSystem::Os9 {
             return Ok(check::os9(&self.image)?.1);
         }
+        if self.fs == FileSystem::DragonDos {
+            return Ok(check::dragondos(&self.image)?.1);
+        }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.1)
     }
@@ -958,6 +1051,9 @@ impl Volume {
         if self.fs == FileSystem::Os9 {
             return os9_write::check_name(&self.path(name.as_ref()));
         }
+        if self.fs == FileSystem::DragonDos {
+            return dragondos::parse_name(name.as_ref()).map(|_| ());
+        }
         names::split_new(&self.path(name.as_ref())).map(|_| ())
     }
 
@@ -971,7 +1067,9 @@ impl Volume {
     /// then it's replaced (its space freed first, so a file that only fits
     /// once the old one is gone still fits). On RS-DOS, as SAVE does, the
     /// replacement keeps the file's directory slot; on OS-9, where nothing
-    /// replaces a file in place, it is deleted and written again.
+    /// replaces a file in place, it is deleted and written again; on DragonDOS
+    /// the old file is kept as `NAME.BAK` (a `NAME.BAK` already there is deleted
+    /// first), as the real DOS does.
     ///
     /// Space is chosen as the real system chooses it. RS-DOS: granules spread
     /// out from the directory track. Like the real thing, a file always ends in
@@ -1011,6 +1109,11 @@ impl Volume {
             )?;
             return plan.apply(&mut self.image);
         }
+        if self.fs == FileSystem::DragonDos {
+            let plan =
+                dragondos_write::plan_write(&self.dragon()?, path.as_ref(), data, self.overwrite)?;
+            return plan.apply(&mut self.image);
+        }
         let (granules, usable) = self.writable()?;
         let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
         let file = rsdos::NewFile {
@@ -1031,6 +1134,9 @@ impl Volume {
     pub fn fits(&self, path: impl AsRef<[u8]>, len: usize) -> Result<bool> {
         if self.fs == FileSystem::Os9 {
             return os9_write::fits(&self.os9()?, &self.path(path.as_ref()), len, self.overwrite);
+        }
+        if self.fs == FileSystem::DragonDos {
+            return dragondos_write::fits(&self.dragon()?, path.as_ref(), len, self.overwrite);
         }
         let (granules, usable) = self.writable()?;
         let (name, ext) = names::split_new(&self.path(path.as_ref()))?;
@@ -1063,6 +1169,10 @@ impl Volume {
             let plan = os9_write::plan_delete(&self.os9()?, &self.path(path.as_ref()))?;
             return plan.apply(&mut self.image);
         }
+        if self.fs == FileSystem::DragonDos {
+            let plan = dragondos_write::plan_delete(&self.dragon()?, path.as_ref())?;
+            return plan.apply(&mut self.image);
+        }
         let (granules, _) = self.writable()?;
         let (name, ext) = names::split(&self.path(path.as_ref()))?;
         rsdos::plan_delete(&self.image, granules, &name, &ext)?.apply(&mut self.image)
@@ -1077,6 +1187,11 @@ impl Volume {
                 &self.path(path.as_ref()),
                 &self.path(new_name.as_ref()),
             )?;
+            return plan.apply(&mut self.image);
+        }
+        if self.fs == FileSystem::DragonDos {
+            let plan =
+                dragondos_write::plan_rename(&self.dragon()?, path.as_ref(), new_name.as_ref())?;
             return plan.apply(&mut self.image);
         }
         let (granules, _) = self.writable()?;
@@ -1098,6 +1213,19 @@ impl Volume {
         }
         let plan =
             os9_write::plan_make_dir(&self.os9()?, &self.path(path.as_ref()), &os9_new(options))?;
+        plan.apply(&mut self.image)
+    }
+
+    /// Protect a DragonDOS file against being changed, replaced, renamed or
+    /// deleted, or take its protection off (DragonDOS only).
+    pub fn set_locked(&mut self, path: impl AsRef<[u8]>, locked: bool) -> Result<()> {
+        if self.fs != FileSystem::DragonDos {
+            return Err(Error::Unsupported(format!(
+                "protecting files on {} disks",
+                self.fs.name()
+            )));
+        }
+        let plan = dragondos_write::plan_protect(&self.dragon()?, path.as_ref(), locked)?;
         plan.apply(&mut self.image)
     }
 

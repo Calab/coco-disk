@@ -133,6 +133,11 @@ pub enum Oddity {
     },
     /// OS-9: `DD.FMT` has bits set that mean nothing (the top five).
     UnknownFormatBits(u8),
+    /// DragonDOS: the copy of the directory track (track 16) isn't the same as
+    /// the directory track. The real DragonDOS reads the directory track and
+    /// only uses the copy when it can't, so this loses nothing until the
+    /// first can't be read.
+    DirectoryCopyDiffers,
     /// The image file holds fewer sectors than the disk it describes. The
     /// DriveWire and Becker tools store only the sectors in use.
     ImageShorter {
@@ -186,6 +191,10 @@ impl fmt::Display for Oddity {
                 "the allocation bitmap covers {covered} of the disk's {disk} sectors"
             ),
             Oddity::UnknownFormatBits(b) => write!(f, "DD.FMT has unknown bits set (${b:02X})"),
+            Oddity::DirectoryCopyDiffers => write!(
+                f,
+                "the copy of the directory track (track 16) differs from the directory track"
+            ),
             Oddity::ImageShorter { held, disk } => {
                 write!(f, "the image holds {held} sectors of the disk's {disk}")
             }
@@ -959,6 +968,176 @@ pub(crate) fn os9(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
         // A sector the controller can't read. In space nothing uses that is
         // marked in use, it is a bad block marked out of use (or protection),
         // not lost space.
+        if let Some(why) = unreadable_at(image, s as u32, owner[s] != NONE) {
+            if kind == SectorUse::Unowned {
+                unowned.pop();
+            }
+            unreadable_sectors.push((s as u32, kind.clone(), why));
+        }
+        if present {
+            map[s] = kind;
+        }
+    }
+    for (s, owner, why) in unreadable_sectors {
+        let (cylinder, side, sector) = image.coordinates(s)?;
+        problems.push(Problem::UnreadableSector {
+            cylinder,
+            side,
+            sector,
+            owner,
+            why,
+        });
+    }
+    for (first, count, who) in runs(&marked_free) {
+        problems.push(Problem::SectorsMarkedFree {
+            first,
+            count,
+            owner: use_of(who),
+        });
+    }
+    for (first, count, (a, b)) in runs(&shared) {
+        problems.push(Problem::SectorsShared {
+            first,
+            count,
+            first_owner: use_of(a),
+            second_owner: use_of(b),
+        });
+    }
+    for (first, count, ()) in runs(&unowned) {
+        problems.push(Problem::SectorsUnowned { first, count });
+    }
+    Ok((map, problems))
+}
+
+/// Check a DragonDOS disk: what each sector of the image is used for (the
+/// image's sector index is the LSN), and the problems. The copy of the
+/// directory track is shown as the directory track is.
+pub(crate) fn dragondos(image: &DiskImage) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
+    use crate::dragondos as dd;
+    const NONE: usize = usize::MAX;
+    const SYSTEM: usize = usize::MAX - 1;
+    const DIRECTORY: usize = usize::MAX - 2;
+
+    let fs = dd::DragonDos::open(image)?;
+    let count = image.sector_count() as usize;
+    let mut problems = Vec::new();
+    if (count as u32) < fs.tracks * fs.spt {
+        problems.push(Problem::Odd {
+            path: Vec::new(),
+            oddity: Oddity::ImageShorter {
+                held: count as u32,
+                disk: fs.tracks * fs.spt,
+            },
+        });
+    }
+    let limit = (fs.total as usize).min(count);
+
+    // The directory track and its copy.
+    let mut owner = vec![NONE; count];
+    let mut copy_differs = false;
+    for (base, is_copy) in [(fs.dir_lsn, false), (fs.backup_lsn(), true)] {
+        for n in 0..dd::TRACK_SECTORS {
+            let lsn = (base + n) as usize;
+            if lsn < count {
+                owner[lsn] = if n < 2 { SYSTEM } else { DIRECTORY };
+            }
+            if is_copy {
+                let (a, b) = (
+                    image.read_sector_at(fs.dir_lsn + n),
+                    image.read_sector_at(base + n),
+                );
+                copy_differs |= matches!((a, b), (Ok(a), Ok(b)) if a != b);
+            }
+        }
+    }
+    if copy_differs {
+        problems.push(Problem::Odd {
+            path: Vec::new(),
+            oddity: Oddity::DirectoryCopyDiffers,
+        });
+    }
+
+    // The files.
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut shared: Vec<(u32, (usize, usize))> = Vec::new();
+    let entries = fs.entries()?;
+    let mut seen_names = std::collections::HashSet::new();
+    for e in &entries {
+        let name = e.file_name();
+        if !seen_names.insert((e.name, e.ext)) {
+            problems.push(Problem::DuplicateName { name: name.clone() });
+        }
+        let id = names.len();
+        names.push(name.clone());
+        let chain = fs.chain(e);
+        if chain.fault {
+            problems.push(Problem::Damaged {
+                path: name.clone(),
+                why: "its entries or extents don't add up (a loop, a slot or sectors past the disk, or a continuation entry that isn't one)".into(),
+            });
+        }
+        for x in &chain.extents {
+            for lsn in x.lsn..x.lsn + x.count {
+                let lsn = lsn as usize;
+                if lsn >= limit {
+                    continue;
+                }
+                match owner[lsn] {
+                    NONE => owner[lsn] = id,
+                    other if other == id => {}
+                    other => shared.push((lsn as u32, (other, id))),
+                }
+            }
+        }
+    }
+    // Entries past the end marker, which DragonDOS never reads.
+    let mut hidden = 0u32;
+    let mut look_like_files = 0u32;
+    let mut past_end = false;
+    for index in 0..dd::MAX_ENTRIES {
+        let e = fs.entry(index)?;
+        if past_end && !e.is_deleted() {
+            hidden += 1;
+            look_like_files += u32::from(!e.is_continuation() && e.name[0] != 0);
+        }
+        past_end |= e.is_end();
+    }
+    if hidden > 0 {
+        problems.push(Problem::Odd {
+            path: Vec::new(),
+            oddity: Oddity::DataAfterEndMarker {
+                slots: hidden,
+                look_like_files,
+            },
+        });
+    }
+
+    let use_of = |who: usize| match who {
+        NONE => SectorUse::Unowned,
+        SYSTEM => SectorUse::System,
+        DIRECTORY => SectorUse::Directory(Vec::new()),
+        id => SectorUse::File(names[id].clone()),
+    };
+    let mut map = vec![SectorUse::Outside; count];
+    let mut marked_free = Vec::new();
+    let mut unowned = Vec::new();
+    let mut unreadable_sectors = Vec::new();
+    for s in 0..count {
+        let present = image.read_sector_at(s as u32).is_ok();
+        let bit = (s < limit).then(|| fs.is_free(s as u32)).transpose()?;
+        let kind = match (owner[s], bit) {
+            (NONE, None) => SectorUse::Outside,
+            (NONE, Some(true)) => SectorUse::Free,
+            (NONE, Some(false)) => {
+                unowned.push((s as u32, ()));
+                SectorUse::Unowned
+            }
+            (who, Some(true)) if who != SYSTEM && who != DIRECTORY => {
+                marked_free.push((s as u32, who));
+                use_of(who)
+            }
+            (who, _) => use_of(who),
+        };
         if let Some(why) = unreadable_at(image, s as u32, owner[s] != NONE) {
             if kind == SectorUse::Unowned {
                 unowned.pop();

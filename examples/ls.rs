@@ -68,6 +68,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(" Owner    Last modified    Attributes Sector Bytecount Name");
         println!("-------   ---------------  ---------- ------ --------- ----");
         list_os9(&vol, &dir, 0, recurse)?;
+    } else if vol.file_system() == FileSystem::DragonDos {
+        for entry in vol.list("")? {
+            let damaged = if entry.damaged { "  DAMAGED" } else { "" };
+            let locked = if entry.locked == Some(true) {
+                " P"
+            } else {
+                "  "
+            };
+            let kind = entry
+                .file_type
+                .map_or("Data".to_string(), |t| format!("{t:?}"));
+            let addresses = match (entry.load_address, entry.exec_address) {
+                (Some(load), Some(exec)) => format!("load ${load:04X} exec ${exec:04X}"),
+                _ => String::new(),
+            };
+            println!(
+                "{:12}{locked} {kind:12} {:7} bytes  {addresses}{damaged}",
+                entry.name_text(),
+                entry.size,
+            );
+        }
     } else {
         for entry in vol.list("")? {
             let damaged = if entry.damaged { "  DAMAGED" } else { "" };

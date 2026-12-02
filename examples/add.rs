@@ -9,7 +9,9 @@
 //! ```
 //!
 //! On an OS-9 disk the name is a path (the directory must exist) and
-//! needs no file type: OS-9 doesn't keep one.
+//! needs no file type: OS-9 doesn't keep one. Nor does DragonDOS: the file
+//! is put on the disk as it is (a BASIC or machine-code file already
+//! starts with the nine-byte header DragonDOS uses).
 //!
 //! On an RS-DOS disk a directory entry records what the file is: a BASIC program, data, a
 //! machine-language program or editor text, and whether it is ASCII or
@@ -36,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Refused (with a plain-English error) if the name is bad, the file
     // exists already, or the disk is full. Nothing changes if it is refused.
-    if vol.file_system() == FileSystem::Os9 {
+    if matches!(vol.file_system(), FileSystem::Os9 | FileSystem::DragonDos) {
         vol.write(name, &data, &WriteOptions::new())?;
         return save(&vol, image_path, data.len());
     }

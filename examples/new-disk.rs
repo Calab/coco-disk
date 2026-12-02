@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run --example new-disk -- NEW.DSK          # 35 tracks
 //! cargo run --example new-disk -- NEW.DSK 40       # 40 tracks
+//! cargo run --example new-disk -- NEW.DSK dragon   # DragonDOS, 40 tracks
 //! cargo run --example new-disk -- NEW.DSK os9      # OS-9, 35 tracks
 //! cargo run --example new-disk -- NEW.DSK os9-40 NAME   # also os9-ds40, os9-ds80
 //! cargo run --example new-disk -- NEW.DSK os9-hd:20000 # an OS-9 hard disk image
@@ -25,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !(1..=3).contains(&args.len()) {
         eprintln!(
-            "usage: cargo run --example new-disk -- NEW.DSK [35|40|os9|os9-40|os9-ds40|os9-ds80|os9-hd:SECTORS] [NAME]"
+            "usage: cargo run --example new-disk -- NEW.DSK [35|40|dragon|os9|os9-40|os9-ds40|os9-ds80|os9-hd:SECTORS] [NAME]"
         );
         std::process::exit(2);
     }
@@ -46,13 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args.get(1).map(String::as_str) {
             None | Some("35") => Layout::RsDos35,
             Some("40") => Layout::RsDos40,
-            Some("os9") => Layout::Os9Ss35,
+            Some("dragon") => Layout::DragonDos40,
+        Some("os9") => Layout::Os9Ss35,
             Some("os9-40") => Layout::Os9Ss40,
             Some("os9-ds40") => Layout::Os9Ds40,
             Some("os9-ds80") => Layout::Os9Ds80,
             Some(hd) if hd.starts_with("os9-hd:") => Layout::Os9HardDisk(hd[7..].parse()?),
             Some(other) => return Err(format!(
-                "{other} tracks: choose 35, 40, os9, os9-40, os9-ds40, os9-ds80 or os9-hd:SECTORS"
+                "{other} tracks: choose 35, 40, dragon, os9, os9-40, os9-ds40, os9-ds80 or os9-hd:SECTORS"
             )
             .into()),
         };
