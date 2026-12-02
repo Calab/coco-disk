@@ -154,6 +154,30 @@ fn samples_accept_changes() {
         for (file, contents) in &before {
             assert!(&vol.read(file).unwrap() == contents, "{name}");
         }
+        // On a DMK image (a protected disk, say) only the sectors written
+        // may differ, gaps, marks and the rest of the track included: every
+        // byte that changed is in a sector that changed (its data or CRC).
+        if vol.image().container() == coco_disk::Container::Dmk {
+            let after = vol.image().to_bytes();
+            assert_eq!(after.len(), bytes.len(), "{name}");
+            let differing = bytes.iter().zip(&after).filter(|(a, b)| a != b).count();
+            let orig = DiskImage::from_bytes(&bytes).unwrap();
+            let sectors = (0..orig.sector_count())
+                .filter(
+                    |&i| match (orig.read_sector_at(i), vol.image().read_sector_at(i)) {
+                        (Ok(a), Ok(b)) => a != b,
+                        _ => false,
+                    },
+                )
+                .count();
+            assert!(sectors > 0 && differing > 0, "{name}");
+            // Each changed sector can differ in its data and its 2 CRC bytes.
+            assert!(
+                differing <= sectors * 258,
+                "{name}: {differing} bytes in {sectors} sectors"
+            );
+            println!("{name}: {differing} bytes changed, in {sectors} sectors");
+        }
         // Saved and opened again, it is the same disk.
         let again = Volume::open(DiskImage::from_bytes(&vol.image().to_bytes()).unwrap()).unwrap();
         assert_eq!(again.file_system(), FileSystem::RsDos, "{name}");

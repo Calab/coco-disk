@@ -5,6 +5,8 @@
 //! sector number (1 to 18): a double-sided image's second side isn't part
 //! of the file system.
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
 use crate::image::DiskImage;
 use crate::names;
@@ -141,7 +143,7 @@ impl<'a> RsDos<'a> {
         let sector = track_sector(image, DIR_TRACK, FAT_SECTOR)
             .map_err(|_| Error::UnknownFileSystem("no FAT sector on track 17".into()))?;
         let mut fat = [0; 256];
-        fat.copy_from_slice(sector);
+        fat.copy_from_slice(&sector);
         Ok(Self {
             image,
             granules,
@@ -285,7 +287,7 @@ impl<'a> RsDos<'a> {
             };
             let (track, first) = granule_position(g);
             for s in 0..sectors as u32 {
-                out.extend_from_slice(track_sector(self.image, track, first + s)?);
+                out.extend_from_slice(&track_sector(self.image, track, first + s)?);
             }
         }
         out.truncate(extent.size);
@@ -305,8 +307,8 @@ pub(crate) fn granule_position(g: u8) -> (u32, u32) {
 /// A sector of the disk's first side. RS-DOS sectors are 256 bytes; a
 /// protected disk can have sectors of other sizes, which aren't part of the
 /// file system.
-fn track_sector(image: &DiskImage, track: u32, sector: u32) -> Result<&[u8]> {
-    let bytes = image.sector(track, 0, sector)?;
+fn track_sector(image: &DiskImage, track: u32, sector: u32) -> Result<Cow<'_, [u8]>> {
+    let bytes = image.read_sector(track, 0, sector)?;
     if bytes.len() == 256 {
         Ok(bytes)
     } else {
@@ -329,10 +331,7 @@ pub(crate) fn detect(image: &DiskImage) -> Option<u32> {
     if image.cylinders() <= DIR_TRACK || image.sectors_per_track() != TRACK_SECTORS {
         return None;
     }
-    let fat: [u8; 256] = track_sector(image, DIR_TRACK, FAT_SECTOR)
-        .ok()?
-        .try_into()
-        .ok()?;
+    let fat = sector_array(image, DIR_TRACK, FAT_SECTOR).ok()?;
     let every = ((image.cylinders() - 1) * 2).min(MAX_GRANULES);
     [every, 78, 68]
         .into_iter()
@@ -449,6 +448,13 @@ const NEW_FILE_PAIR: u32 = 16;
 /// worth are read only, for now).
 pub(crate) const MAX_WRITABLE_GRANULES: u32 = 78;
 
+/// A sector of the disk's first side as an array (RS-DOS sectors are 256
+/// bytes).
+fn sector_array(image: &DiskImage, track: u32, sector: u32) -> Result<[u8; 256]> {
+    let bytes = track_sector(image, track, sector)?;
+    Ok(<[u8; 256]>::try_from(&*bytes).expect("a 256-byte sector"))
+}
+
 /// Which granules can be used, by granule number: those whose sectors are
 /// all in the image. An image file can end part way through a disk, and a
 /// protected disk's DMK image can lack sectors anywhere; a granule that
@@ -542,10 +548,7 @@ impl RsDos<'_> {
     /// The nine directory sectors.
     fn dir_sectors(&self) -> Result<Vec<[u8; 256]>> {
         (0..DIR_SECTORS)
-            .map(|s| {
-                track_sector(self.image, DIR_TRACK, FIRST_DIR_SECTOR + s)
-                    .map(|b| <[u8; 256]>::try_from(b).expect("256-byte sector"))
-            })
+            .map(|s| sector_array(self.image, DIR_TRACK, FIRST_DIR_SECTOR + s))
             .collect()
     }
 
@@ -684,9 +687,7 @@ pub(crate) fn plan_write(
         let sector = first + (n % GRANULE_SECTORS) as u32;
         // Only what the file fills is written; the rest of a partly used
         // sector is what the sector held.
-        let mut bytes: [u8; 256] = track_sector(image, track, sector)?
-            .try_into()
-            .expect("256-byte sector");
+        let mut bytes = sector_array(image, track, sector)?;
         bytes[..piece.len()].copy_from_slice(piece);
         plan.put(track, sector, bytes);
     }

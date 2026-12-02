@@ -89,8 +89,19 @@
 //! read it. The disk's usual sector size, sectors a track and first sector
 //! number are the commonest among its tracks, so a few protected tracks
 //! don't change them. Sectors are returned at their own size, but the file
-//! systems here only use 256-byte ones. Single-density sectors are found
-//! but can't be read yet; changing a DMK image isn't supported yet.
+//! systems here only use 256-byte ones.
+//!
+//! **Writing a sector** puts the new data where the old was and works out
+//! the CRC again, as a controller does, and changes nothing else: not the
+//! data mark (a deleted sector stays deleted), the ID field, the gaps, or any
+//! other sector. A single-density sector is written with each byte twice,
+//! CRC included. [`crate::DiskImage::write_sector_crc`] can instead leave
+//! the stored CRC alone or store one given (`Crc::Keep`, `Crc::Set`), to
+//! keep or make a protected disk's wrong CRCs. Tested by running the real
+//! Disk BASIC ROM in XRoar on disks this crate wrote to: it reads the files,
+//! including on a copy-protected disk, and it cannot read a sector given a
+//! wrong CRC on purpose. (XRoar can't write to some protected disks, such as
+//! `MAKZANTH` and `wild1` in the sample set, even unmodified.)
 //!
 //! # RS-DOS (Disk BASIC)
 //!

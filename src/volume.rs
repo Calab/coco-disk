@@ -646,7 +646,7 @@ fn is_dragondos(image: &DiskImage) -> bool {
     if image.sector_size() != 256 || image.sectors_per_track() != 18 {
         return false;
     }
-    let Ok(sector) = image.sector(20, 0, 1) else {
+    let Ok(sector) = image.read_sector(20, 0, 1) else {
         return false;
     };
     if sector.len() != 256 {

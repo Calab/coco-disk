@@ -7,7 +7,10 @@
 //! exactly as read, so an image written back is as it was, protection and
 //! all.
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
+use crate::image::Crc;
 
 /// The header at the start of a file.
 pub(crate) const HEADER_LEN: usize = 16;
@@ -159,13 +162,70 @@ impl Dmk {
     /// ID field is intact and names that cylinder. (The side in an ID
     /// field isn't compared, as the drive's controller doesn't.)
     pub fn find(&self, cylinder: u32, side: u32, id: u32) -> Option<&DmkSector> {
+        let (record, i) = self.locate(cylinder, side, id)?;
+        Some(&self.records[record][i])
+    }
+
+    /// Where [`Dmk::find`] finds a sector: its track record, and its place
+    /// in that record's list.
+    pub fn locate(&self, cylinder: u32, side: u32, id: u32) -> Option<(usize, usize)> {
         if cylinder >= self.tracks || side >= self.sides {
             return None;
         }
-        self.records[(cylinder * self.sides + side) as usize]
-            .iter()
-            .find(|s| u32::from(s.id) == id && u32::from(s.id_cylinder) == cylinder && s.id_crc_ok)
+        let record = (cylinder * self.sides + side) as usize;
+        let i = self.records[record].iter().position(|s| {
+            u32::from(s.id) == id && u32::from(s.id_cylinder) == cylinder && s.id_crc_ok
+        })?;
+        Some((record, i))
     }
+}
+
+/// A sector's data: borrowed from the records where it is stored as it is,
+/// copied out of single density's doubled bytes.
+pub(crate) fn read<'a>(records: &'a [u8], sector: &DmkSector) -> Cow<'a, [u8]> {
+    if sector.step == 1 {
+        Cow::Borrowed(&records[sector.data..sector.data + sector.size])
+    } else {
+        Cow::Owned(
+            (0..sector.size)
+                .map(|k| records[sector.data + k * sector.step])
+                .collect(),
+        )
+    }
+}
+
+/// Replace a sector's data (exactly `sector.size` bytes), and its CRC as
+/// `crc` says. The data mark, the ID field and everything else on the
+/// track are left as they are, so a deleted sector stays deleted.
+pub(crate) fn write(records: &mut [u8], sector: &mut DmkSector, bytes: &[u8], crc: Crc) {
+    debug_assert_eq!(bytes.len(), sector.size);
+    let step = sector.step;
+    // A single-density byte is stored twice.
+    let put = |records: &mut [u8], at: usize, byte: u8| records[at..at + step].fill(byte);
+    for (k, &byte) in bytes.iter().enumerate() {
+        put(records, sector.data + k * step, byte);
+    }
+    let init = if sector.double_density {
+        CRC_INIT_DD
+    } else {
+        CRC_INIT_SD
+    };
+    let mut field = vec![records[sector.data - step]];
+    field.extend_from_slice(bytes);
+    let computed = crc16(init, &field);
+    let at = sector.data + sector.size * step;
+    let wanted = match crc {
+        Crc::Recalculate => Some(computed),
+        Crc::Set(value) => Some(value),
+        Crc::Keep => None,
+    };
+    if let Some(value) = wanted {
+        let [hi, lo] = value.to_be_bytes();
+        put(records, at, hi);
+        put(records, at + step, lo);
+    }
+    let stored = u16::from_be_bytes([records[at], records[at + step]]);
+    sector.data_crc_ok = stored == computed;
 }
 
 /// The sectors in one track record, which starts at `base` in the records.

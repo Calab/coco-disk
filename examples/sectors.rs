@@ -26,8 +26,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut image = DiskImage::from_bytes(&std::fs::read(path)?)?;
 
     // A bad track or sector number is an error, not a panic. Side 0; a
-    // double-sided image's other side is `image.sector(track, 1, sector)`.
-    let bytes = image.sector(track, 0, sector)?;
+    // double-sided image's other side is `image.read_sector(track, 1, sector)`.
+    // (`read_sector` copies only where it must, e.g. a DMK image's
+    // single-density sectors; `sector` always borrows.)
+    let bytes = image.read_sector(track, 0, sector)?;
     println!("{path}, track {track} sector {sector}:");
     for (i, row) in bytes.chunks(16).enumerate() {
         let hex: Vec<String> = row.iter().map(|b| format!("{b:02X}")).collect();
@@ -46,8 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(fill) = args.get(3) {
         let byte = u8::from_str_radix(fill, 16)?;
-        // `write_sector` takes exactly one sector's worth of bytes.
-        image.write_sector(track, 0, sector, &vec![byte; image.sector_size()])?;
+        // `write_sector` takes exactly one sector's worth of bytes. (On a DMK
+        // image it also works out the sector's CRC again; see
+        // `write_sector_crc` to do otherwise.)
+        let len = image.read_sector(track, 0, sector)?.len();
+        image.write_sector(track, 0, sector, &vec![byte; len])?;
         std::fs::write(path, image.to_bytes())?;
         println!("Filled the sector with ${byte:02X} and saved {path}.");
     }

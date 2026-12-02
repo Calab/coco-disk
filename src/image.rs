@@ -2,6 +2,8 @@
 //! `.dsk`, a JVC `.dsk` (or `.jvc`) or a VDK file. Nothing here knows about
 //! file systems. The layouts are described in [`crate::formats`].
 
+use std::borrow::Cow;
+
 use crate::dmk::{self, Dmk};
 use crate::error::{Error, Result};
 
@@ -35,6 +37,24 @@ pub enum Container {
     /// raw images can't, so it is kept exactly as it is, and only the
     /// sectors you ask to change are touched. See [`crate::formats`].
     Dmk,
+}
+
+/// What to do about a sector's CRC when its data is written, in
+/// [`DiskImage::write_sector_crc`]. Only disk images that store CRCs (DMK)
+/// have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Crc {
+    /// Work out the right one, as a disk controller does when it writes a
+    /// sector. What [`DiskImage::write_sector`] does.
+    Recalculate,
+    /// Leave the stored one as it is: if it was right it is now wrong
+    /// (unless the data is the same), and if it was wrong (as a protected
+    /// disk's can be) it stays so.
+    Keep,
+    /// Store this one, whatever the data: to make a sector with a wrong CRC,
+    /// or put back one that was read from a protected disk.
+    Set(u16),
 }
 
 /// A disk's sectors, in memory. Changes are made here and written out
@@ -362,9 +382,16 @@ impl DiskImage {
 
     /// Set every byte of every sector to `byte`.
     pub(crate) fn fill(&mut self, byte: u8) {
-        // (A DMK image can't be made yet, so nothing formats one.)
-        if self.dmk.is_none() {
-            self.data.fill(byte);
+        let Self { dmk, data, .. } = self;
+        match dmk {
+            None => data.fill(byte),
+            // Every sector's data, with its CRC made right.
+            Some(dmk) => {
+                for s in dmk.records.iter_mut().flatten() {
+                    let bytes = vec![byte; s.size];
+                    dmk::write(data, s, &bytes, Crc::Recalculate);
+                }
+            }
         }
     }
 
@@ -408,7 +435,8 @@ impl DiskImage {
     /// first with that number in the track, whose ID field is intact and
     /// names this cylinder), and returns it at its own size, which can
     /// differ from [`DiskImage::sector_size`] on a protected disk. A sector
-    /// recorded in single density can't be read this way yet.
+    /// recorded in single density can't be borrowed this way: use
+    /// [`DiskImage::read_sector`].
     pub fn sector(&self, cylinder: u32, side: u32, sector: u32) -> Result<&[u8]> {
         if self.dmk.is_some() {
             return self.dmk_sector(cylinder, side, sector);
@@ -416,8 +444,19 @@ impl DiskImage {
         self.sector_at(self.index_of(cylinder, side, sector)?)
     }
 
-    /// A sector of a DMK image.
+    /// A sector of a DMK image, borrowed (not single density).
     fn dmk_sector(&self, cylinder: u32, side: u32, sector: u32) -> Result<&[u8]> {
+        match self.read_dmk(cylinder, side, sector)? {
+            Cow::Borrowed(bytes) => Ok(bytes),
+            Cow::Owned(_) => Err(Error::Unsupported(
+                "borrowing a sector recorded in single density from a DMK image: use read_sector"
+                    .into(),
+            )),
+        }
+    }
+
+    /// A sector of a DMK image, copied if it has to be.
+    fn read_dmk(&self, cylinder: u32, side: u32, sector: u32) -> Result<Cow<'_, [u8]>> {
         let dmk = self.dmk.as_ref().expect("a DMK image");
         let s = dmk
             .find(cylinder, side, sector)
@@ -426,16 +465,52 @@ impl DiskImage {
                 side,
                 sector,
             })?;
-        if s.step != 1 {
-            return Err(Error::Unsupported(
-                "reading sectors recorded in single density from DMK images (not yet)".into(),
-            ));
-        }
-        Ok(&self.data[s.data..s.data + s.size])
+        Ok(dmk::read(&self.data, s))
     }
 
-    /// Replace a sector; `bytes` must be exactly [`DiskImage::sector_size`]
-    /// long.
+    /// Where a DMK image's sector with this index is, from the disk's usual
+    /// layout: cylinder, side, sector number.
+    fn dmk_coordinates(&self, index: u32) -> Result<(u32, u32, u32)> {
+        if index >= self.count {
+            return Err(Error::SectorIndexOutOfRange {
+                index,
+                count: self.count,
+            });
+        }
+        let per_cylinder = self.sides * self.sectors_per_track;
+        let within = index % per_cylinder;
+        Ok((
+            index / per_cylinder,
+            within / self.sectors_per_track,
+            within % self.sectors_per_track + self.first_sector,
+        ))
+    }
+
+    /// Like [`DiskImage::sector`], but works for every sector, however it
+    /// is stored: the bytes are borrowed from the image where they are
+    /// stored as they are, and copied where they aren't (the single-density
+    /// sectors of a DMK image, which store every byte twice).
+    pub fn read_sector(&self, cylinder: u32, side: u32, sector: u32) -> Result<Cow<'_, [u8]>> {
+        if self.dmk.is_some() {
+            return self.read_dmk(cylinder, side, sector);
+        }
+        self.sector(cylinder, side, sector).map(Cow::Borrowed)
+    }
+
+    /// Like [`DiskImage::sector_at`], but works for every sector: see
+    /// [`DiskImage::read_sector`].
+    pub fn read_sector_at(&self, index: u32) -> Result<Cow<'_, [u8]>> {
+        if self.dmk.is_some() {
+            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            return self.read_dmk(cylinder, side, sector);
+        }
+        self.sector_at(index).map(Cow::Borrowed)
+    }
+
+    /// Replace a sector; `bytes` must be exactly as long as the sector (for
+    /// nearly every sector, [`DiskImage::sector_size`]). On a DMK image the
+    /// sector's CRC is worked out again, as a disk controller does when it
+    /// writes one; see [`DiskImage::write_sector_crc`] to do otherwise.
     pub fn write_sector(
         &mut self,
         cylinder: u32,
@@ -443,11 +518,72 @@ impl DiskImage {
         sector: u32,
         bytes: &[u8],
     ) -> Result<()> {
+        self.write_sector_crc(cylinder, side, sector, bytes, Crc::Recalculate)
+    }
+
+    /// Replace a sector, and say what to do about its CRC. Only DMK images
+    /// store CRCs: on others [`Crc::Recalculate`] and [`Crc::Keep`] change
+    /// nothing, and [`Crc::Set`] is refused.
+    ///
+    /// The sector's data mark and ID field, and everything else on the
+    /// track, are left as they are, so a protected disk stays protected
+    /// except for the sectors written. A deleted sector stays deleted.
+    ///
+    /// ```
+    /// use coco_disk::{Container, Crc, DiskImage};
+    ///
+    /// let mut image = DiskImage::new(Container::Raw, 35, 1, 18, 256)?;
+    /// image.write_sector_crc(0, 0, 1, &[0x42; 256], Crc::Recalculate)?;
+    /// assert_eq!(image.sector(0, 0, 1)?[0], 0x42);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn write_sector_crc(
+        &mut self,
+        cylinder: u32,
+        side: u32,
+        sector: u32,
+        bytes: &[u8],
+        crc: Crc,
+    ) -> Result<()> {
         if self.dmk.is_some() {
-            return Err(Error::Unsupported("changing DMK images (not yet)".into()));
+            return self.write_dmk(cylinder, side, sector, bytes, crc);
+        }
+        if let Crc::Set(_) = crc {
+            return Err(Error::NotRepresentable(
+                "this kind of disk image stores no CRCs".into(),
+            ));
         }
         let index = self.index_of(cylinder, side, sector)?;
         self.write_sector_at(index, bytes)
+    }
+
+    /// Write a sector of a DMK image.
+    fn write_dmk(
+        &mut self,
+        cylinder: u32,
+        side: u32,
+        sector: u32,
+        bytes: &[u8],
+        crc: Crc,
+    ) -> Result<()> {
+        let Self { dmk, data, .. } = self;
+        let dmk = dmk.as_mut().expect("a DMK image");
+        let (record, i) = dmk
+            .locate(cylinder, side, sector)
+            .ok_or(Error::SectorNotFound {
+                cylinder,
+                side,
+                sector,
+            })?;
+        let s = &mut dmk.records[record][i];
+        if bytes.len() != s.size {
+            return Err(Error::WrongSectorLength {
+                expected: s.size,
+                got: bytes.len(),
+            });
+        }
+        dmk::write(data, s, bytes, crc);
+        Ok(())
     }
 
     /// The sector with this index (see [`DiskImage`]). On a DMK image the
@@ -455,28 +591,19 @@ impl DiskImage {
     /// isn't there is [`Error::SectorNotFound`].
     pub fn sector_at(&self, index: u32) -> Result<&[u8]> {
         if self.dmk.is_some() {
-            if index >= self.count {
-                return Err(Error::SectorIndexOutOfRange {
-                    index,
-                    count: self.count,
-                });
-            }
-            let per_cylinder = self.sides * self.sectors_per_track;
-            let within = index % per_cylinder;
-            return self.dmk_sector(
-                index / per_cylinder,
-                within / self.sectors_per_track,
-                within % self.sectors_per_track + self.first_sector,
-            );
+            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            return self.dmk_sector(cylinder, side, sector);
         }
         Ok(&self.data[self.slot(index)?])
     }
 
     /// Replace the sector with this index; `bytes` must be exactly
-    /// [`DiskImage::sector_size`] long.
+    /// [`DiskImage::sector_size`] long (for a DMK image, as long as the
+    /// sector). The CRC is recalculated, as for [`DiskImage::write_sector`].
     pub fn write_sector_at(&mut self, index: u32, bytes: &[u8]) -> Result<()> {
         if self.dmk.is_some() {
-            return Err(Error::Unsupported("changing DMK images (not yet)".into()));
+            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            return self.write_dmk(cylinder, side, sector, bytes, Crc::Recalculate);
         }
         let slot = self.slot(index)?;
         if bytes.len() != self.sector_size {
@@ -710,13 +837,16 @@ mod tests {
     }
 
     #[test]
-    fn dmk_single_density_sectors_are_found_but_not_yet_read() {
+    fn dmk_single_density_sectors_are_read_by_copying() {
         use crate::dmk::tests::{Sec, file, standard, track};
         let sd = track(6400, false, &[Sec::new(1, 0, 1, 256, 0x66)]);
         let records = vec![track(6400, true, &standard(0, 0, 0)), sd];
         let bytes = file(2, true, 6400, &records);
         let image = DiskImage::from_bytes(&bytes).unwrap();
+        // It can't be borrowed (the bytes are stored twice), but can be read.
         assert!(matches!(image.sector(1, 0, 1), Err(Error::Unsupported(_))));
+        assert_eq!(&*image.read_sector(1, 0, 1).unwrap(), &[0x66; 256][..]);
+        assert_eq!(&*image.read_sector(0, 0, 3).unwrap(), &[3; 256][..]);
         assert_eq!(image.to_bytes(), bytes);
     }
 
@@ -746,23 +876,193 @@ mod tests {
         ));
     }
 
+    /// The positions of a file's bytes that a sector's data and CRC occupy.
+    fn sector_bytes(
+        bytes: &[u8],
+        cylinder: u32,
+        sector: u32,
+        track_len: usize,
+    ) -> std::ops::Range<usize> {
+        let image = DiskImage::from_bytes(bytes).unwrap();
+        let dmk = image.dmk.as_ref().unwrap();
+        let s = dmk.find(cylinder, 0, sector).unwrap();
+        let _ = track_len;
+        16 + s.data..16 + s.data + (s.size + 2) * s.step
+    }
+
     #[test]
-    fn dmk_images_cannot_be_changed_or_made_yet() {
+    fn dmk_writes_change_only_the_sector_and_its_crc() {
         use crate::dmk::tests::{file, standard, track};
-        let bytes = file(1, true, 6400, &[track(6400, true, &standard(0, 0, 0))]);
+        let records: Vec<Vec<u8>> = (0..3)
+            .map(|c| track(6400, true, &standard(c, 0, c * 16)))
+            .collect();
+        let before = file(3, true, 6400, &records);
+        let mut image = DiskImage::from_bytes(&before).unwrap();
+        image.write_sector(1, 0, 7, &[0xAB; 256]).unwrap();
+        assert_eq!(&*image.read_sector(1, 0, 7).unwrap(), &[0xAB; 256][..]);
+        let after = image.to_bytes();
+        assert_eq!(after.len(), before.len());
+        // Only that sector's data and CRC differ: gaps, marks, ID fields and
+        // every other sector are as they were.
+        let changed = sector_bytes(&before, 1, 7, 6400);
+        let differ: Vec<usize> = (0..before.len())
+            .filter(|&i| before[i] != after[i])
+            .collect();
+        assert!(!differ.is_empty() && differ.iter().all(|i| changed.contains(i)));
+        // The CRC is right, so a controller (or this crate) finds it good.
+        let again = DiskImage::from_bytes(&after).unwrap();
+        let s = again.dmk.as_ref().unwrap().find(1, 0, 7).unwrap();
+        assert!(s.data_crc_ok && s.id_crc_ok);
+        // The same by index (cylinder 1 starts at index 18).
+        image.write_sector_at(18 + 8, &[0xCD; 256]).unwrap();
+        assert_eq!(&*image.read_sector(1, 0, 9).unwrap(), &[0xCD; 256][..]);
+        assert!(
+            DiskImage::from_bytes(&image.to_bytes())
+                .unwrap()
+                .dmk
+                .unwrap()
+                .records[1]
+                .iter()
+                .all(|s| s.data_crc_ok)
+        );
+    }
+
+    #[test]
+    fn dmk_crc_choices() {
+        use crate::dmk::tests::{file, standard, track};
+        let mut sectors = standard(0, 0, 0x20);
+        sectors[3].bad_data_crc = true; // sector 4 has a wrong CRC
+        let bytes = file(1, true, 6400, &[track(6400, true, &sectors)]);
+        let crc_at = |image: &DiskImage, n: u32| {
+            let img = image.to_bytes();
+            let r = sector_bytes(&img, 0, n, 6400);
+            u16::from_be_bytes([img[r.end - 2], img[r.end - 1]])
+        };
+        let good = |image: &DiskImage, n: u32| {
+            DiskImage::from_bytes(&image.to_bytes())
+                .unwrap()
+                .dmk
+                .unwrap()
+                .find(0, 0, n)
+                .unwrap()
+                .data_crc_ok
+        };
         let mut image = DiskImage::from_bytes(&bytes).unwrap();
+        assert!(!good(&image, 4));
+        let wrong = crc_at(&image, 4);
+
+        // Keep: the data changes, the CRC stays (and stays wrong).
+        image
+            .write_sector_crc(0, 0, 4, &[1; 256], Crc::Keep)
+            .unwrap();
+        assert_eq!(crc_at(&image, 4), wrong);
+        assert!(!good(&image, 4));
+        assert_eq!(&*image.read_sector(0, 0, 4).unwrap(), &[1; 256][..]);
+        // Keep on a sector with a right CRC makes it wrong.
+        image
+            .write_sector_crc(0, 0, 5, &[9; 256], Crc::Keep)
+            .unwrap();
+        assert!(!good(&image, 5));
+        // Recalculate repairs both.
+        image
+            .write_sector_crc(0, 0, 4, &[1; 256], Crc::Recalculate)
+            .unwrap();
+        image.write_sector(0, 0, 5, &[9; 256]).unwrap();
+        assert!(good(&image, 4) && good(&image, 5));
+        // Set stores what it is given, right or wrong.
+        image
+            .write_sector_crc(0, 0, 6, &[2; 256], Crc::Set(0xBEEF))
+            .unwrap();
+        assert_eq!(crc_at(&image, 6), 0xBEEF);
+        assert!(!good(&image, 6));
+        let right = {
+            let mut copy = image.clone();
+            copy.write_sector(0, 0, 6, &[2; 256]).unwrap();
+            crc_at(&copy, 6)
+        };
+        image
+            .write_sector_crc(0, 0, 6, &[2; 256], Crc::Set(right))
+            .unwrap();
+        assert!(good(&image, 6));
+        // Raw images have no CRCs: Set is refused, the others just write.
+        let mut raw = DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap();
         assert!(matches!(
-            image.write_sector(0, 0, 1, &[0; 256]),
-            Err(Error::Unsupported(_))
+            raw.write_sector_crc(0, 0, 1, &[0; 256], Crc::Set(1)),
+            Err(Error::NotRepresentable(_))
+        ));
+        raw.write_sector_crc(0, 0, 1, &[7; 256], Crc::Keep).unwrap();
+        assert_eq!(raw.sector(0, 0, 1).unwrap()[0], 7);
+    }
+
+    #[test]
+    fn dmk_writes_keep_the_data_mark_and_respect_sector_sizes() {
+        use crate::dmk::tests::{Sec, file, standard, track};
+        let mut sectors = standard(0, 0, 0);
+        sectors[2].mark = 0xF8; // sector 3 is deleted
+        let mut big: Vec<Sec> = (10..=12).map(|i| Sec::new(1, 0, i, 1024, i)).collect();
+        big.truncate(3);
+        let bytes = file(
+            2,
+            true,
+            6400,
+            &[track(6400, true, &sectors), track(6400, true, &big)],
+        );
+        let mut image = DiskImage::from_bytes(&bytes).unwrap();
+        image.write_sector(0, 0, 3, &[5; 256]).unwrap();
+        let dmk = DiskImage::from_bytes(&image.to_bytes())
+            .unwrap()
+            .dmk
+            .unwrap();
+        let s = dmk.find(0, 0, 3).unwrap();
+        assert!(
+            s.deleted && s.data_crc_ok,
+            "still deleted, with a right CRC"
+        );
+        // A sector of 1,024 bytes takes exactly 1,024.
+        assert!(matches!(
+            image.write_sector(1, 0, 11, &[0; 256]),
+            Err(Error::WrongSectorLength {
+                expected: 1024,
+                got: 256
+            })
+        ));
+        image.write_sector(1, 0, 11, &[0x77; 1024]).unwrap();
+        assert_eq!(&*image.read_sector(1, 0, 11).unwrap(), &[0x77; 1024][..]);
+        assert!(matches!(
+            image.write_sector(0, 0, 40, &[0; 256]),
+            Err(Error::SectorNotFound { .. })
         ));
         assert!(matches!(
-            image.write_sector_at(0, &[0; 256]),
-            Err(Error::Unsupported(_))
+            image.write_sector_at(9999, &[0; 256]),
+            Err(Error::SectorIndexOutOfRange { .. })
         ));
-        assert!(matches!(
-            DiskImage::new(Container::Dmk, 35, 1, 18, 256),
-            Err(Error::Unsupported(_))
-        ));
+    }
+
+    #[test]
+    fn dmk_single_density_sectors_are_written_doubled() {
+        use crate::dmk::tests::{Sec, file, standard, track};
+        let sd = track(
+            6400,
+            false,
+            &[Sec::new(1, 0, 1, 256, 0x66), Sec::new(1, 0, 2, 256, 0x11)],
+        );
+        let before = file(2, true, 6400, &[track(6400, true, &standard(0, 0, 0)), sd]);
+        let mut image = DiskImage::from_bytes(&before).unwrap();
+        let data: Vec<u8> = (0..=255).collect();
+        image.write_sector(1, 0, 1, &data).unwrap();
+        assert_eq!(&*image.read_sector(1, 0, 1).unwrap(), &data[..]);
+        assert_eq!(&*image.read_sector(1, 0, 2).unwrap(), &[0x11; 256][..]);
+        let after = image.to_bytes();
+        // Stored twice, and with a right CRC (also stored twice).
+        let dmk = image.dmk.as_ref().unwrap();
+        let s = dmk.find(1, 0, 1).unwrap();
+        assert_eq!(s.step, 2);
+        for k in [0usize, 1, 100, 255] {
+            assert_eq!(after[16 + s.data + 2 * k], data[k]);
+            assert_eq!(after[16 + s.data + 2 * k + 1], data[k]);
+        }
+        let again = DiskImage::from_bytes(&after).unwrap();
+        assert!(again.dmk.unwrap().find(1, 0, 1).unwrap().data_crc_ok);
     }
 
     #[test]

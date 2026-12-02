@@ -123,7 +123,7 @@ impl fmt::Display for Problem {
 /// image of a protected disk can lack some, and a cut-short file the last.)
 fn present(image: &DiskImage, track: u32, sector: u32) -> Option<usize> {
     let index = image.index_of(track, 0, sector).ok()?;
-    image.sector_at(index).ok().map(|_| index as usize)
+    image.read_sector_at(index).ok().map(|_| index as usize)
 }
 
 /// Check an RS-DOS disk of `granules` granules: what each sector of the
