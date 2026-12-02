@@ -20,7 +20,7 @@ mod rsdos;
 mod timestamp;
 mod volume;
 
-pub use check::{Problem, SectorUse};
+pub use check::{Oddity, Problem, SectorUse, Severity};
 pub use error::{Error, Result};
 pub use image::{Container, Crc, DiskImage, SectorInfo};
 pub use timestamp::Timestamp;

@@ -303,16 +303,32 @@ impl<'a> Os9<'a> {
     /// a set bit meaning in use, most significant bit first). Bits past the
     /// disk's clusters, or past the bitmap, aren't part of it.
     pub fn free_clusters(&self) -> Result<u32> {
+        let map = self.bitmap()?;
+        Ok((0..self.mapped_clusters())
+            .filter(|&c| map[(c / 8) as usize] & (0x80 >> (c % 8)) == 0)
+            .count() as u32)
+    }
+
+    /// The clusters the allocation bitmap covers.
+    pub fn mapped_clusters(&self) -> u32 {
         let l = &self.lsn0;
-        let clusters = (l.total / l.cluster).min(l.map_bytes * 8);
+        (l.total / l.cluster).min(l.map_bytes * 8)
+    }
+
+    /// Sectors the allocation bitmap takes, from LSN 1.
+    pub fn bitmap_sectors(&self) -> u32 {
+        self.lsn0.map_bytes.div_ceil(SECTOR as u32)
+    }
+
+    /// The allocation bitmap's bytes.
+    pub fn bitmap(&self) -> Result<Vec<u8>> {
+        let l = &self.lsn0;
         let mut map = Vec::with_capacity(l.map_bytes as usize);
-        for n in 0..l.map_bytes.div_ceil(SECTOR as u32) {
+        for n in 0..self.bitmap_sectors() {
             map.extend_from_slice(&self.sector(1 + n)?);
         }
         map.truncate(l.map_bytes as usize);
-        Ok((0..clusters)
-            .filter(|&c| map[(c / 8) as usize] & (0x80 >> (c % 8)) == 0)
-            .count() as u32)
+        Ok(map)
     }
 }
 
@@ -358,6 +374,7 @@ pub(crate) mod tests {
             let total = data.len().div_ceil(256).max(1);
             let parts = parts.clamp(1, total);
             let mut segments = Vec::new();
+            let mut gaps = Vec::new();
             let mut done = 0;
             for p in 0..parts {
                 let n = if p + 1 == parts {
@@ -381,8 +398,12 @@ pub(crate) mod tests {
                 });
                 done += n;
                 if p + 1 < parts {
-                    self.take(); // something else in between
+                    gaps.push(self.take()); // something else in between...
                 }
+            }
+            // ...which isn't, in the end: the gap is free again.
+            for gap in gaps {
+                self.used[gap as usize] = false;
             }
             segments
         }
@@ -443,7 +464,7 @@ pub(crate) mod tests {
         let l = &mut b.sectors[0];
         l[0..3].copy_from_slice(&630u32.to_be_bytes()[1..]);
         l[3] = 18;
-        l[4..6].copy_from_slice(&78u16.to_be_bytes());
+        l[4..6].copy_from_slice(&79u16.to_be_bytes());
         l[6..8].copy_from_slice(&1u16.to_be_bytes());
         l[8..11].copy_from_slice(&2u32.to_be_bytes()[1..]);
         l[14..16].copy_from_slice(&0x1234u16.to_be_bytes());
@@ -456,6 +477,8 @@ pub(crate) mod tests {
             n[3] |= 0x80;
             n
         });
+        // The boot track, cylinder 34, which OS-9's format marks in use.
+        b.used[612..630].fill(true);
         // The bitmap
         for (n, used) in b.used.clone().into_iter().enumerate() {
             if used {
@@ -581,11 +604,10 @@ pub(crate) mod tests {
         let image = sample();
         let os9 = Os9::open(&image).unwrap();
         let free = os9.free_clusters().unwrap();
-        // 630 sectors, but the bitmap's 78 bytes map 624.
-        assert!(free < 624 && free > 560, "{free}");
-        // Every sector the builder took is in use.
-        let used = 624 - free;
-        assert!(used > 3 + 1 + 2 + 1, "{used}");
+        // 630 sectors; the boot track's 18 and what the builder took are in use.
+        assert!(free < 630 - 18 && free > 560, "{free}");
+        let used = 630 - free;
+        assert!(used > 18 + 3 + 1 + 2 + 1, "{used}");
     }
 
     #[test]

@@ -51,6 +51,8 @@ pub(crate) struct Entry {
     pub first_granule: u8,
     /// Bytes used in the file's last sector.
     pub last_bytes: u16,
+    /// The entry's 16 spare bytes aren't all zero.
+    pub spare_used: bool,
 }
 
 impl Entry {
@@ -63,6 +65,7 @@ impl Entry {
             ascii: bytes[12],
             first_granule: bytes[13],
             last_bytes: u16::from_be_bytes([bytes[14], bytes[15]]),
+            spare_used: bytes[16..32].iter().any(|&b| b != 0),
         }
     }
 
@@ -175,6 +178,39 @@ impl<'a> RsDos<'a> {
         (0..self.granules as usize)
             .filter(|&g| self.fat[g] == FAT_FREE && usable[g])
             .count() as u32
+    }
+
+    /// Whatever the directory holds past its end marker (the first entry
+    /// starting `$FF`), which Disk BASIC never reads: how many 32-byte slots
+    /// aren't all `$FF`, and how many of those look like files (a printable
+    /// name, a valid ASCII flag, and granules that end properly).
+    pub fn after_end(&self) -> Result<(u32, u32)> {
+        let (mut used, mut files) = (0, 0);
+        let mut ended = false;
+        for s in 0..DIR_SECTORS {
+            let sector = track_sector(self.image, DIR_TRACK, FIRST_DIR_SECTOR + s)?;
+            for bytes in sector.as_chunks::<ENTRY_LEN>().0 {
+                if !ended {
+                    ended = bytes[0] == ENTRY_END;
+                } else if bytes.iter().any(|&b| b != 0xFF) {
+                    used += 1;
+                    if entry_is_plausible(bytes)
+                        && chain_is_valid(&self.fat, self.granules, bytes[13])
+                    {
+                        files += 1;
+                    }
+                }
+            }
+        }
+        Ok((used, files))
+    }
+
+    /// Whether the FAT sector has bytes past the table that are neither
+    /// `$00` nor `$FF`.
+    pub fn fat_beyond_table_used(&self) -> bool {
+        self.fat[self.granules as usize..]
+            .iter()
+            .any(|&b| b != 0x00 && b != 0xFF)
     }
 
     /// The files in the directory, in order. The directory ends at the

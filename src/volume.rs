@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::check::{self, Problem, SectorUse};
+use crate::check::{self, Problem, SectorUse, Severity};
 use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
@@ -646,7 +646,9 @@ impl Volume {
     /// What every sector of the image is used for, in the order the image
     /// stores them (see [`DiskImage::sector_at`]): the FAT, the directory,
     /// the granules of each file, free and lost granules, and what isn't
-    /// part of the file system. Fails if the disk has no RS-DOS on it.
+    /// part of the file system. On OS-9 the sectors are numbered as OS-9
+    /// numbers them (LSN), and a file's path is its names from the root,
+    /// joined by `/`. Fails if the disk has no file system this can check.
     ///
     /// ```
     /// use coco_disk::{Container, FileType, Layout, SectorUse, Volume};
@@ -663,17 +665,31 @@ impl Volume {
     /// ```
     pub fn sector_map(&self) -> Result<Vec<SectorUse>> {
         if self.fs == FileSystem::Os9 {
-            return Err(Error::Unsupported("checking OS-9 disks (not yet)".into()));
+            return Ok(check::os9(&self.image)?.0);
         }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.0)
     }
 
-    /// Check the whole disk, changing nothing: every file's granules can
+    /// Check the whole disk, changing nothing, and report its **damage**: what
+    /// can lose or hide data, or stop the real system reading a file. (Things that are merely unusual, which the real system copes
+    /// with, are left out: [`Volume::validate_strict`] has those too, and
+    /// [`Problem::severity`] says which is which.) Every file's granules can
     /// be followed to a proper end, no granule belongs to two files or is
-    /// marked free while a file uses it, no granule is marked in use that
-    /// nothing uses, and no two files share a name. An empty list means the
-    /// disk is sound. Fails only if the disk has no RS-DOS on it.
+    /// marked free while a file uses it, no sector of a file can't be read,
+    /// and no two files share a name. An empty list means the disk is
+    /// sound. Fails only if the disk has no file system this can check.
+    ///
+    /// On OS-9 it checks that every file and directory can be followed (its
+    /// descriptor, its segments within the disk, its size within its
+    /// segments), that directories begin with `..` and `.` naming the right
+    /// sectors, that no sector is claimed twice, that the allocation bitmap
+    /// marks every sector a file uses, that no two names in a directory
+    /// differ only in case, and that link counts, where a disk keeps them,
+    /// are right. Problems with sectors are reported as runs ("sectors 100
+    /// to 119 are marked free but belong to file CMDS/shell"). Sectors marked
+    /// in use that nothing uses (lost space, or a reservation) only reduce the
+    /// space there is, and are reported by [`Volume::validate_strict`].
     ///
     /// ```
     /// use coco_disk::{Container, FileType, Layout, Volume};
@@ -687,8 +703,24 @@ impl Volume {
     /// # Ok::<(), coco_disk::Error>(())
     /// ```
     pub fn validate(&self) -> Result<Vec<Problem>> {
+        Ok(self
+            .validate_strict()?
+            .into_iter()
+            .filter(|p| p.severity() == Severity::Damage)
+            .collect())
+    }
+
+    /// Like [`Volume::validate`], but reports everything unusual about the
+    /// disk, not only the damage: the [`Severity::Irregularity`] problems too,
+    /// which the real system copes with (see [`Problem::severity`]). Each
+    /// problem says which it is, so none can be mistaken for the other.
+    ///
+    /// On a copy-protected DMK disk, for instance, a track of sectors with
+    /// wrong CRCs in space marked in use by no file is an irregularity, not
+    /// damage: it is how the disk keeps Disk BASIC away.
+    pub fn validate_strict(&self) -> Result<Vec<Problem>> {
         if self.fs == FileSystem::Os9 {
-            return Err(Error::Unsupported("checking OS-9 disks (not yet)".into()));
+            return Ok(check::os9(&self.image)?.1);
         }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.1)
@@ -1137,14 +1169,13 @@ mod tests {
             Err(Error::Unsupported(_))
         ));
         assert!(matches!(vol.delete("hello"), Err(Error::Unsupported(_))));
-        assert!(matches!(vol.validate(), Err(Error::Unsupported(_))));
     }
 
     #[test]
     fn os9_free_space_is_counted_from_the_bitmap() {
         let vol = os9_volume();
         let free = vol.free_sectors().unwrap();
-        assert!(free > 560 && free < 624, "{free}");
+        assert!(free > 560 && free < 612, "{free}");
         assert_eq!(vol.free_bytes().unwrap(), free * 256);
         // RS-DOS's granules aren't an OS-9 notion.
         assert!(vol.free_granules().is_err());

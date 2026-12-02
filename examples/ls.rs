@@ -1,24 +1,50 @@
 //! List everything on a Color Computer disk image, then check it.
 //!
 //! ```text
-//! cargo run --example ls -- GAMES.DSK
+//! cargo run --example ls -- GAMES.DSK              # the whole disk
+//! cargo run --example ls -- GAMES.OS9 CMDS         # just the directory CMDS (and what is in it)
+//! cargo run --example ls -- GAMES.OS9 -n           # only the root: don't go into directories
+//! cargo run --example ls -- GAMES.OS9 CMDS -n      # only CMDS
+//! cargo run --example ls -- GAMES.DSK -s           # strict: report irregularities too
 //! ```
 //!
 //! Shows an RS-DOS disk as Disk BASIC's `DIR` would: name, extension, file
 //! type, whether it is ASCII or binary, and the size. Shows an OS-9 disk as
 //! `dir -e` would, every directory in turn: owner, date, attributes, the
-//! sector of the file descriptor, size and name. Then the space left, then
+//! sector of the file descriptor, size and name. An OS-9 disk's directories
+//! are listed in turn unless you give `-n`. Then the space left, then
 //! any problems `validate` finds. A disk with no file system this crate can
 //! read (DragonDOS is recognised but not supported yet) is reported as
 //! sectors only.
+//!
+//! The check reports damage (what can lose or hide data, or stop a file being
+//! read). With `-s` it also reports irregularities: things unusual that the
+//! real system copes with, such as space marked in use that no file uses, a
+//! protected disk's unreadable sectors, or an image file shorter than the
+//! disk it describes.
 
-use coco_disk::{DiskImage, Error, FileSystem, Volume};
+use coco_disk::{DiskImage, Error, FileSystem, Severity, Volume};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = std::env::args().nth(1) else {
-        eprintln!("usage: cargo run --example ls -- DISK.DSK");
+    // The image, then (OS-9) a directory to list, and -n not to go into
+    // the directories inside it.
+    let mut recurse = true;
+    let mut strict = false;
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "-n" {
+            recurse = false;
+        } else if arg == "-s" {
+            strict = true;
+        } else {
+            args.push(arg);
+        }
+    }
+    let Some(path) = args.first().cloned() else {
+        eprintln!("usage: cargo run --example ls -- DISK.DSK [DIRECTORY] [-n] [-s]");
         std::process::exit(2);
     };
+    let dir = args.get(1).cloned().unwrap_or_default();
     let image = DiskImage::from_bytes(&std::fs::read(&path)?)?;
     println!(
         "{path}: {:?} image, {} tracks, {} side{}, {} sectors of {} bytes",
@@ -41,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
         println!(" Owner    Last modified    Attributes Sector Bytecount Name");
         println!("-------   ---------------  ---------- ------ --------- ----");
-        list_os9(&vol, "", 0)?;
+        list_os9(&vol, &dir, 0, recurse)?;
     } else {
         for entry in vol.list("")? {
             let damaged = if entry.damaged { "  DAMAGED" } else { "" };
@@ -60,14 +86,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("{} bytes free.", vol.free_bytes()?);
 
-    match vol.validate() {
+    let found = if strict {
+        vol.validate_strict()
+    } else {
+        vol.validate()
+    };
+    match found {
         Ok(problems) => {
             println!();
             if problems.is_empty() {
                 println!("No problems found.");
             }
             for problem in problems {
-                println!("Problem: {problem}");
+                let kind = match problem.severity() {
+                    Severity::Damage => "Problem",
+                    _ => "Irregularity",
+                };
+                println!("{kind}: {problem}");
             }
         }
         // (Checking an OS-9 disk isn't written yet.)
@@ -78,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Print directory `dir` of an OS-9 disk and, indented, those inside it.
-fn list_os9(vol: &Volume, dir: &str, depth: usize) -> coco_disk::Result<()> {
+fn list_os9(vol: &Volume, dir: &str, depth: usize, recurse: bool) -> coco_disk::Result<()> {
     for entry in vol.list(dir)? {
         let name = entry.name_text();
         let date = entry.modified.map_or("                 ".to_string(), |t| {
@@ -99,13 +134,13 @@ fn list_os9(vol: &Volume, dir: &str, depth: usize) -> coco_disk::Result<()> {
             "  ".repeat(depth),
             if entry.damaged { "  DAMAGED" } else { "" },
         );
-        if entry.is_dir() && !entry.damaged {
+        if recurse && entry.is_dir() && !entry.damaged {
             let inner = if dir.is_empty() {
                 name
             } else {
                 format!("{dir}/{name}")
             };
-            list_os9(vol, &inner, depth + 1)?;
+            list_os9(vol, &inner, depth + 1, recurse)?;
         }
     }
     Ok(())

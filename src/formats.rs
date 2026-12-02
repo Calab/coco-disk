@@ -262,6 +262,43 @@
 //!   held), which isn't the same from one call to the next. This crate
 //!   leaves what the sector held.
 //!
+//! ## Damage and irregularities
+//! [`crate::Volume::validate`] reports damage: what can lose or hide data,
+//! waste space, or stop the real system reading a file. A
+//! [`crate::Volume::validate_strict`] reports everything unusual too, tagged
+//! [`crate::Severity::Irregularity`]. A finding is an irregularity only where
+//! the real system was tried on it. For RS-DOS the real Disk BASIC 1.1 was
+//! run in XRoar on disks made to have each, and read the file (and wrote the
+//! next one) as if nothing were odd:
+//!
+//! * the 16 spare bytes of a directory entry set (some DOSes use them);
+//! * a file type of 5 or `$80`, not 0 to 3 (Disk BASIC doesn't check it);
+//! * a last sector recorded as 256 bytes, as Toolshed writes it, not the
+//!   partly filled one Disk BASIC writes;
+//! * FAT bytes past the granules set (Disk BASIC never reads them, and
+//!   writes them as zeros);
+//! * anything after the directory's end marker, an entry starting `$FF`. This
+//!   one was a surprise in kind: Disk BASIC *stops* at that marker, so an entry
+//!   after it, even a perfectly good one, cannot be found. It is harmless to the
+//!   rest of the disk, and a disk can keep its own data there (a FLEX disk
+//!   that boots from Disk BASIC does); but a file there is hidden.
+//!
+//! A sector the controller can't read (a DMK sector with a wrong data CRC, or
+//! one missing from its track) is **damage** if it is in a file, the directory
+//! or the FAT, since the real system reports an I/O error reading it. If it is
+//! in free space, in the unused end of a file's last granule, or in a granule
+//! marked in use that no file uses, it is an irregularity: a bad block marked
+//! out of use, or what copy protection leaves, which Disk BASIC never touches.
+//! Space marked in use that no file uses is an irregularity too, whether it
+//! is lost, reserved on purpose, or a bad block marked out of use: it only
+//! reduces the space there is, and this crate never writes to it. (That was
+//! a choice. Nothing on a disk shows whether a reservation was deliberate,
+//! and lost space can be an orphaned file, but nothing more can be lost from
+//! a file nothing leads to.)
+//! The image file being shorter than the disk it describes (the DriveWire and
+//! Becker tools store only the sectors in use, 46 of the 71 sample OS-9 disks)
+//! is an irregularity too.
+//!
 //! ## What `validate` checks
 //! Each file's granule chain is followed from its entry: it must stay on the
 //! disk, not loop, never reach a granule the FAT calls free, end in a byte
@@ -337,6 +374,32 @@
 //! descriptor. A deleted or unused entry starts with a zero byte. The first
 //! two entries are `..` and `.`; the root's `..` is the root. Paths are
 //! names between `/`, and names are compared without regard to case.
+//!
+//! ## The boot track
+//! Disk BASIC's `DOS` command boots OS-9 by loading its bootstrap from
+//! cylinder 34, side 0: LSN 612 on a single-sided disk of 18 sectors a
+//! track, 1,224 on a double-sided one (`34 × sides × DD.SPT`). OS-9's
+//! `format` marks that track's sectors in use in the bitmap, on a bootable
+//! disk with the signature `OS` at the start of its first sector, and on
+//! nearly every other disk too (56 of the sample disks are bootable, a few
+//! more only reserve it). `validate` calls them the boot track, not lost
+//! space. The boot file, named by `DD.BT` and `DD.BSZ`, is an ordinary file
+//! (`OS9Boot`) in the root directory.
+//!
+//! ## What `validate` checks on OS-9
+//! That every file and directory can be followed: its descriptor can be
+//! read, its segments are within the disk (and the image), its size is
+//! within its segments. That a directory begins with `..` and `.` naming
+//! its parent and itself. That no two names in a directory differ only in
+//! case. That no sector is claimed by two files, or by a file and the disk's
+//! own tables. That the allocation bitmap marks every sector a file uses. And
+//! that a link count, where a disk keeps one, equals the number of directory
+//! entries that name the file: a count of 0 means a tool that doesn't keep
+//! them (the DriveWire and Becker tools don't: 714 files on 48 sample
+//! disks), and the root's may be 1 or 2. What the strict check adds: sectors
+//! marked in use that nothing uses, apart from the boot track. Real disks have
+//! these: three of the 71 sample disks have runs of them (orphaned files,
+//! left when something deleted their entries without freeing them).
 //!
 //! ## Telling it from other disks
 //! A disk is taken to be OS-9 when LSN 0 describes one (a cluster of a power

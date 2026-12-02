@@ -404,3 +404,120 @@ fn samples_os9_read_everything() {
     println!("{disks} OS-9 disks: {dirs} directories, {files} files, all read");
     assert!(disks >= 60 && files > 1000);
 }
+
+/// Check every OS-9 sample: the sector map covers the image, every disk is
+/// free of damage, and strict validation finds the three that have space
+/// marked in use that nothing uses (orphaned files, and a stray sector).
+/// Run with `--nocapture` to see the findings.
+#[test]
+fn samples_os9_validate() {
+    use coco_disk::{FileSystem, Problem, SectorUse, Volume};
+    let (mut disks, mut with_lost_space) = (0, Vec::new());
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let count = image.sector_count() as usize;
+        let vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::Os9 {
+            continue;
+        }
+        disks += 1;
+        let map = vol.sector_map().unwrap();
+        assert_eq!(map.len(), count, "{name}");
+        let free = map.iter().filter(|u| **u == SectorUse::Free).count() as u32;
+        // The map's free sectors are the bitmap's, but for the few the bitmap
+        // doesn't cover and those past the end of a short image.
+        assert!(free <= vol.free_sectors().unwrap(), "{name}");
+        // No damage on any of them.
+        assert_eq!(vol.validate().unwrap(), [], "{name}");
+        let lost: Vec<_> = vol
+            .validate_strict()
+            .unwrap()
+            .into_iter()
+            .filter(|p| matches!(p, Problem::SectorsUnowned { .. }))
+            .collect();
+        if !lost.is_empty() {
+            println!(
+                "{name}: {} runs of space in use that nothing uses",
+                lost.len()
+            );
+            for p in lost.iter().take(4) {
+                println!("    {p}");
+            }
+            with_lost_space.push(name);
+        }
+    }
+    println!(
+        "{disks} OS-9 disks, none damaged; {} with lost space",
+        with_lost_space.len()
+    );
+    assert_eq!(with_lost_space.len(), 3, "{with_lost_space:?}");
+    for n in ["CITY", "sstar", "LARRY1"] {
+        assert!(with_lost_space.iter().any(|d| d.contains(n)), "{n}");
+    }
+}
+
+/// What strict validation adds on every sample: irregularities only, and
+/// the default result is exactly the strict result without them. Run with
+/// `--nocapture` to see what real disks have.
+#[test]
+fn samples_strict_validation() {
+    use coco_disk::{Oddity, Problem, Severity, Volume};
+    let mut counts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let vol = Volume::open(image).unwrap();
+        if !vol.features().files {
+            continue;
+        }
+        let default = vol.validate().unwrap();
+        let strict = vol.validate_strict().unwrap();
+        // Default = damage; strict = damage and irregularities, in the same order.
+        let damage: Vec<_> = strict
+            .iter()
+            .filter(|p| p.severity() == Severity::Damage)
+            .cloned()
+            .collect();
+        assert_eq!(default, damage, "{name}");
+        for p in strict
+            .iter()
+            .filter(|p| p.severity() == Severity::Irregularity)
+        {
+            let kind = match p {
+                Problem::Odd { oddity, .. } => match oddity {
+                    Oddity::SpareBytesNotZero => "spare directory bytes used",
+                    Oddity::UnusualFileType(_) => "file type beyond 3",
+                    Oddity::LastSectorFull => "last sector recorded as 256 bytes",
+                    Oddity::DataAfterEndMarker { .. } => "data after the directory end marker",
+                    Oddity::FatBeyondTable => "FAT bytes past the granules",
+                    Oddity::ImageShorter { .. } => "image shorter than its disk",
+                    _ => "other",
+                },
+                Problem::UnreadableSector { .. } => "sector that can't be read, not in a file",
+                _ => "other",
+            };
+            counts
+                .entry(kind.to_string())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+    for (kind, mut disks) in counts.clone() {
+        disks.sort();
+        disks.dedup();
+        println!("{:3} disks: {kind}   e.g. {}", disks.len(), disks[0]);
+    }
+    let disks = |k: &str| {
+        let mut v = counts.get(k).cloned().unwrap_or_default();
+        v.dedup();
+        v.len()
+    };
+    // The figures an independent survey of the raw bytes found.
+    assert_eq!(disks("file type beyond 3"), 1);
+    assert!(disks("spare directory bytes used") >= 6);
+    assert!(disks("data after the directory end marker") >= 2);
+    assert!(disks("image shorter than its disk") >= 40);
+}

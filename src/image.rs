@@ -525,9 +525,9 @@ impl DiskImage {
         Ok(dmk::read(&self.data, s))
     }
 
-    /// Where a DMK image's sector with this index is, from the disk's usual
-    /// layout: cylinder, side, sector number.
-    fn dmk_coordinates(&self, index: u32) -> Result<(u32, u32, u32)> {
+    /// Where the sector with this index is, from the disk's usual layout:
+    /// cylinder, side and sector number (see [`DiskImage`]).
+    pub fn coordinates(&self, index: u32) -> Result<(u32, u32, u32)> {
         if index >= self.count {
             return Err(Error::SectorIndexOutOfRange {
                 index,
@@ -558,7 +558,7 @@ impl DiskImage {
     /// [`DiskImage::read_sector`].
     pub fn read_sector_at(&self, index: u32) -> Result<Cow<'_, [u8]>> {
         if self.dmk.is_some() {
-            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            let (cylinder, side, sector) = self.coordinates(index)?;
             return self.read_dmk(cylinder, side, sector);
         }
         self.sector_at(index).map(Cow::Borrowed)
@@ -652,6 +652,13 @@ impl DiskImage {
         })
     }
 
+    /// What the track records about the sector with this index: like
+    /// [`DiskImage::sector_info`].
+    pub fn sector_info_at(&self, index: u32) -> Result<SectorInfo> {
+        let (cylinder, side, sector) = self.coordinates(index)?;
+        self.sector_info(cylinder, side, sector)
+    }
+
     /// Everything a track records, in the order it is recorded: every
     /// sector's ID field, including those a controller could never find
     /// (a cylinder or CRC that is wrong, a number given twice, no data). This
@@ -724,7 +731,7 @@ impl DiskImage {
     /// isn't there is [`Error::SectorNotFound`].
     pub fn sector_at(&self, index: u32) -> Result<&[u8]> {
         if self.dmk.is_some() {
-            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            let (cylinder, side, sector) = self.coordinates(index)?;
             return self.dmk_sector(cylinder, side, sector);
         }
         Ok(&self.data[self.slot(index)?])
@@ -735,7 +742,7 @@ impl DiskImage {
     /// sector). The CRC is recalculated, as for [`DiskImage::write_sector`].
     pub fn write_sector_at(&mut self, index: u32, bytes: &[u8]) -> Result<()> {
         if self.dmk.is_some() {
-            let (cylinder, side, sector) = self.dmk_coordinates(index)?;
+            let (cylinder, side, sector) = self.coordinates(index)?;
             return self.write_dmk(cylinder, side, sector, bytes, Crc::Recalculate);
         }
         let slot = self.slot(index)?;
