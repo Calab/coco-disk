@@ -103,6 +103,17 @@
 //! wrong CRC on purpose. (XRoar can't write to some protected disks, such as
 //! `MAKZANTH` and `wild1` in the sample set, even unmodified.)
 //!
+//! **What a track says about a sector.** [`crate::DiskImage::sector_info`]
+//! gives the sector a read would return its size, density, deleted mark and
+//! CRC state; [`crate::DiskImage::track_sectors`] lists everything a
+//! track records in the order recorded, including what a controller
+//! couldn't find: an ID field naming another cylinder or with a wrong CRC, a
+//! number given twice, an ID field with no data after it. A pointer in the
+//! track's table that doesn't point at an `$FE` ID mark is no sector and
+//! isn't listed (the sample `gofdgame` has 1,821 of them, padding its
+//! tables). Other kinds of image record none of this, and report every
+//! sector as an ordinary one.
+//!
 //! **Making a disk.** [`crate::DiskImage::new`] with `Container::Dmk` (and
 //! so [`crate::Volume::format`]) formats every track as Disk BASIC's DSKINI
 //! does, which was found by having the real ROM format an empty DMK file

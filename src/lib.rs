@@ -20,5 +20,5 @@ mod volume;
 
 pub use check::{Problem, SectorUse};
 pub use error::{Error, Result};
-pub use image::{Container, Crc, DiskImage};
+pub use image::{Container, Crc, DiskImage, SectorInfo};
 pub use volume::{DirEntry, EntryKind, Features, FileSystem, FileType, Layout, Volume};

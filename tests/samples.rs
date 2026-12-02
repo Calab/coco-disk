@@ -236,3 +236,67 @@ fn samples_validate() {
         assert!(free as u32 <= vol.free_sectors().unwrap() + 9, "{name}");
     }
 }
+
+/// What every DMK sample's tracks record: how many sectors are ordinary and
+/// how many are the sort a protected disk uses. The figures for the protected
+/// ones are those found independently, by reading the raw bytes with a
+/// separate script, before this crate could read DMK at all. Run with
+/// `--nocapture` to see the report.
+#[test]
+fn dmk_samples_protection_report() {
+    use coco_disk::Container;
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        if image.container() != Container::Dmk {
+            continue;
+        }
+        let (mut total, mut normal) = (0, 0);
+        let (mut deleted, mut bad_data, mut bad_id, mut no_data) = (0, 0, 0, 0);
+        let (mut other_size, mut single, mut wrong_cyl) = (0, 0, 0);
+        for cylinder in 0..image.cylinders() {
+            for side in 0..image.sides() {
+                for s in image.track_sectors(cylinder, side).unwrap() {
+                    total += 1;
+                    normal += usize::from(s.is_normal() && s.size == 256);
+                    deleted += usize::from(s.deleted);
+                    bad_data += usize::from(s.has_data && !s.data_crc_ok);
+                    bad_id += usize::from(!s.id_crc_ok);
+                    no_data += usize::from(!s.has_data);
+                    other_size += usize::from(s.size != 256);
+                    single += usize::from(!s.double_density);
+                    wrong_cyl += usize::from(u32::from(s.id_cylinder) != cylinder);
+                }
+            }
+        }
+        println!(
+            "{name}: {total} sectors, {normal} ordinary; {deleted} deleted, {bad_data} bad data CRC, \
+             {bad_id} bad ID CRC, {no_data} no data, {other_size} not 256 bytes, {single} single density, \
+             {wrong_cyl} naming another cylinder"
+        );
+        // Figures from the independent survey (dmkscan.py), for what is real.
+        if name.contains("iron1") {
+            assert_eq!((other_size, wrong_cyl, single), (33, 32, 0), "{name}");
+        }
+        if name.contains("BARB1") {
+            assert_eq!((bad_data, other_size, total), (18, 0, 721), "{name}");
+        }
+        if name.contains("gofdgame") {
+            // 355 real sectors (the survey also counted 1,821 pointers that
+            // point at no ID mark, which a controller skips), 31 of them 1,024
+            // bytes and naming another cylinder.
+            assert_eq!(
+                (total, other_size, wrong_cyl, single),
+                (355, 31, 31, 0),
+                "{name}"
+            );
+        }
+        if name.contains("wild1") {
+            assert_eq!(total, 666, "{name}");
+        }
+        if name.contains("GS_Coco3_Demo") || name.contains("720k") {
+            assert_eq!(normal, total, "{name}: nothing unusual about it");
+        }
+    }
+}

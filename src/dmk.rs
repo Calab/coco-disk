@@ -73,6 +73,10 @@ pub(crate) struct DmkSector {
     pub double_density: bool,
     /// The data mark says the sector is deleted (`$F8` or `$F9`).
     pub deleted: bool,
+    /// There is a data field: a data mark followed by all the data. A
+    /// sector with only an ID field is listed (a protected disk has them)
+    /// but has no data to read or write, and a controller can't find it.
+    pub has_data: bool,
     /// The ID field's CRC is right.
     pub id_crc_ok: bool,
     /// The data's CRC is right.
@@ -174,7 +178,10 @@ impl Dmk {
         }
         let record = (cylinder * self.sides + side) as usize;
         let i = self.records[record].iter().position(|s| {
-            u32::from(s.id) == id && u32::from(s.id_cylinder) == cylinder && s.id_crc_ok
+            s.has_data
+                && u32::from(s.id) == id
+                && u32::from(s.id_cylinder) == cylinder
+                && s.id_crc_ok
         })?;
         Some((record, i))
     }
@@ -375,24 +382,26 @@ fn find_sectors(record: &[u8], base: usize, one_byte: bool) -> Vec<DmkSector> {
             data: 0,
             step,
             double_density,
+            has_data: false,
             deleted: false,
             id_crc_ok,
             data_crc_ok: false,
         };
-        // The data mark follows within a window; without one the sector
-        // has no data, and isn't one.
-        let Some(mark) = find_data_mark(record, at + 7 * step, step, double_density) else {
+        // The data mark follows within a window; without one (or with the
+        // data running off the track) the sector has an ID field only.
+        let data_at = find_data_mark(record, at + 7 * step, step, double_density)
+            .map(|mark| (mark, mark + step))
+            .filter(|&(_, data)| data + (size + 2) * step <= record.len());
+        let Some((mark, data)) = data_at else {
+            sectors.push(sector);
             continue;
         };
-        let data = mark + step;
-        if data + (size + 2) * step > record.len() {
-            continue;
-        }
         let mut field = vec![record[mark]];
         field.extend((0..size).map(|k| record[data + k * step]));
         let stored =
             u16::from_be_bytes([record[data + size * step], record[data + (size + 1) * step]]);
         sector.data = base + data;
+        sector.has_data = true;
         sector.deleted = matches!(record[mark], 0xF8 | 0xF9);
         sector.data_crc_ok = crc16(init, &field) == stored;
         sectors.push(sector);
@@ -431,6 +440,10 @@ fn usual_layout(records: &[Vec<DmkSector>]) -> (usize, u32, u32) {
             .max_by_key(|&(item, n)| (n, std::cmp::Reverse(item)))
             .map_or(default, |(item, _)| item)
     }
+    // (Only sectors with data count: a header with no data isn't a sector.)
+    let sectors =
+        |r: &'_ Vec<DmkSector>| r.iter().filter(|s| s.has_data).cloned().collect::<Vec<_>>();
+    let records: Vec<Vec<DmkSector>> = records.iter().map(sectors).collect();
     let size = most_common(records.iter().flatten().map(|s| s.size), 256);
     let spt = most_common(
         records

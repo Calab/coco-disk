@@ -57,6 +57,59 @@ pub enum Crc {
     Set(u16),
 }
 
+/// What a track records about a sector, from [`DiskImage::sector_info`] and
+/// [`DiskImage::track_sectors`]: the things a copy-protected disk plays
+/// with. Only DMK images record them; others report every sector as an
+/// ordinary one of [`DiskImage::sector_size`] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SectorInfo {
+    /// The cylinder, side and sector number written in the sector's ID
+    /// field. A controller only finds a sector whose cylinder is the one it
+    /// is on, so a protected disk can name another.
+    pub id_cylinder: u8,
+    /// The side in the ID field.
+    pub id_side: u8,
+    /// The sector number in the ID field.
+    pub id: u8,
+    /// Bytes of data, from the ID field's size code (128 to 1,024).
+    pub size: usize,
+    /// Recorded in double density (MFM), as nearly every Color Computer
+    /// disk is, rather than single (FM).
+    pub double_density: bool,
+    /// The data mark says the sector is deleted.
+    pub deleted: bool,
+    /// The ID field's CRC is right. A controller can't find a sector whose
+    /// isn't.
+    pub id_crc_ok: bool,
+    /// There is a data field. (False for an ID field with nothing after it.)
+    pub has_data: bool,
+    /// The data's CRC is right (false if there is no data).
+    pub data_crc_ok: bool,
+}
+
+impl SectorInfo {
+    /// An ordinary sector: double density, not deleted, with intact ID and
+    /// data fields.
+    pub fn is_normal(&self) -> bool {
+        self.double_density && !self.deleted && self.id_crc_ok && self.has_data && self.data_crc_ok
+    }
+
+    fn from_dmk(s: &dmk::DmkSector) -> Self {
+        Self {
+            id_cylinder: s.id_cylinder,
+            id_side: s.id_side,
+            id: s.id,
+            size: s.size,
+            double_density: s.double_density,
+            deleted: s.deleted,
+            id_crc_ok: s.id_crc_ok,
+            has_data: s.has_data,
+            data_crc_ok: s.data_crc_ok,
+        }
+    }
+}
+
 /// A disk's sectors, in memory. Changes are made here and written out
 /// with [`DiskImage::to_bytes`].
 ///
@@ -391,7 +444,7 @@ impl DiskImage {
             None => data.fill(byte),
             // Every sector's data, with its CRC made right.
             Some(dmk) => {
-                for s in dmk.records.iter_mut().flatten() {
+                for s in dmk.records.iter_mut().flatten().filter(|s| s.has_data) {
                     let bytes = vec![byte; s.size];
                     dmk::write(data, s, &bytes, Crc::Recalculate);
                 }
@@ -559,6 +612,82 @@ impl DiskImage {
         }
         let index = self.index_of(cylinder, side, sector)?;
         self.write_sector_at(index, bytes)
+    }
+
+    /// What the track records about the sector at this cylinder, side and
+    /// sector number: the one [`DiskImage::read_sector`] would return. On
+    /// images other than DMK, which record none of this, every sector is an
+    /// ordinary one.
+    ///
+    /// ```
+    /// use coco_disk::{Container, DiskImage};
+    ///
+    /// let image = DiskImage::new(Container::Dmk, 35, 1, 18, 256)?;
+    /// let info = image.sector_info(0, 0, 1)?;
+    /// assert!(info.is_normal() && info.size == 256);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn sector_info(&self, cylinder: u32, side: u32, sector: u32) -> Result<SectorInfo> {
+        if let Some(dmk) = &self.dmk {
+            return dmk
+                .find(cylinder, side, sector)
+                .map(SectorInfo::from_dmk)
+                .ok_or(Error::SectorNotFound {
+                    cylinder,
+                    side,
+                    sector,
+                });
+        }
+        self.index_of(cylinder, side, sector)?;
+        Ok(SectorInfo {
+            id_cylinder: cylinder as u8,
+            id_side: side as u8,
+            id: sector as u8,
+            size: self.sector_size,
+            double_density: true,
+            deleted: false,
+            id_crc_ok: true,
+            has_data: true,
+            data_crc_ok: true,
+        })
+    }
+
+    /// Everything a track records, in the order it is recorded: every
+    /// sector's ID field, including those a controller could never find
+    /// (a cylinder or CRC that is wrong, a number given twice, no data). This
+    /// is what shows how a copy-protected disk is made. On images other than
+    /// DMK it is the sectors of the track, in order.
+    ///
+    /// ```
+    /// use coco_disk::{Container, DiskImage};
+    ///
+    /// let image = DiskImage::new(Container::Dmk, 35, 1, 18, 256)?;
+    /// let track = image.track_sectors(17, 0)?;
+    /// assert_eq!(track.len(), 18);
+    /// assert!(track.iter().all(|s| s.is_normal()));
+    /// // DSKINI lays the sectors down interleaved: 1, 12, 5, 16, ...
+    /// assert_eq!(track[1].id, 12);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn track_sectors(&self, cylinder: u32, side: u32) -> Result<Vec<SectorInfo>> {
+        if let Some(dmk) = &self.dmk {
+            if cylinder >= dmk.tracks || side >= dmk.sides {
+                return Err(Error::SectorNotFound {
+                    cylinder,
+                    side,
+                    sector: 0,
+                });
+            }
+            let record = (cylinder * dmk.sides + side) as usize;
+            return Ok(dmk.records[record]
+                .iter()
+                .map(SectorInfo::from_dmk)
+                .collect());
+        }
+        (self.first_sector..self.first_sector + self.sectors_per_track)
+            .filter(|&n| self.index_of(cylinder, side, n).is_ok())
+            .map(|n| self.sector_info(cylinder, side, n))
+            .collect()
     }
 
     /// Write a sector of a DMK image.
@@ -852,6 +981,97 @@ mod tests {
         assert_eq!(&*image.read_sector(1, 0, 1).unwrap(), &[0x66; 256][..]);
         assert_eq!(&*image.read_sector(0, 0, 3).unwrap(), &[3; 256][..]);
         assert_eq!(image.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn sector_info_and_track_sectors_show_what_protection_does() {
+        use crate::dmk::tests::{Sec, file, standard, track};
+        let mut sectors = standard(0, 0, 0);
+        sectors.truncate(10);
+        sectors[1].mark = 0xF8; // sector 2: deleted
+        sectors[2].bad_data_crc = true; // sector 3: data CRC wrong
+        sectors[3].cylinder = 9; // sector 4: names another cylinder
+        sectors.push(Sec::new(0, 0, 5, 256, 0x99)); // a second sector 5
+        sectors.push(Sec::new(0, 0, 20, 1024, 0x77)); // a sector of 1,024
+        let mut record = track(6400, true, &sectors);
+        // Sector 6: its ID CRC wrong. Sector 7: its data mark wiped out.
+        let id_at = |record: &[u8], k: usize| {
+            usize::from(u16::from_le_bytes([record[2 * k], record[2 * k + 1]]) & 0x3FFF)
+        };
+        let at = id_at(&record, 5);
+        record[at + 5] ^= 0xFF;
+        let at = id_at(&record, 6);
+        let mark = (at + 7..at + 60)
+            .find(|&p| record[p..p + 4] == [0xA1, 0xA1, 0xA1, 0xFB])
+            .unwrap();
+        record[mark..mark + 4].fill(0x4E);
+        let bytes = file(1, true, 6400, &[record]);
+        let image = DiskImage::from_bytes(&bytes).unwrap();
+
+        let all = image.track_sectors(0, 0).unwrap();
+        assert_eq!(all.len(), 12);
+        let ids: Vec<u8> = all.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 5, 20]);
+        assert!(all[0].is_normal());
+        assert!(all[1].deleted && !all[1].is_normal() && all[1].data_crc_ok);
+        assert!(!all[2].data_crc_ok && all[2].has_data);
+        assert_eq!(all[3].id_cylinder, 9);
+        assert!(!all[5].id_crc_ok);
+        assert!(!all[6].has_data && !all[6].data_crc_ok);
+        assert_eq!((all[11].size, all[11].is_normal()), (1024, true));
+        assert!(all.iter().all(|s| s.double_density));
+
+        // A controller finds only some of them.
+        assert!(image.sector_info(0, 0, 2).unwrap().deleted);
+        assert!(!image.sector_info(0, 0, 3).unwrap().data_crc_ok);
+        for gone in [4, 6, 7] {
+            assert!(
+                matches!(
+                    image.sector_info(0, 0, gone),
+                    Err(Error::SectorNotFound { .. })
+                ),
+                "sector {gone}"
+            );
+            assert!(image.read_sector(0, 0, gone).is_err());
+        }
+        // The first of two sectors with a number is the one found.
+        assert!(image.read_sector(0, 0, 5).unwrap().iter().all(|&b| b == 5));
+        assert_eq!(image.sector_info(0, 0, 20).unwrap().size, 1024);
+        // Nothing else changed: it's still the same file.
+        assert_eq!(image.to_bytes(), bytes);
+        assert!(image.track_sectors(1, 0).is_err() && image.track_sectors(0, 1).is_err());
+    }
+
+    #[test]
+    fn other_images_report_every_sector_as_ordinary() {
+        let image = DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap();
+        let info = image.sector_info(3, 0, 7).unwrap();
+        assert!(info.is_normal() && info.size == 256);
+        assert_eq!((info.id_cylinder, info.id), (3, 7));
+        assert!(image.sector_info(3, 0, 19).is_err());
+        let track = image.track_sectors(3, 0).unwrap();
+        assert_eq!(
+            track.iter().map(|s| s.id).collect::<Vec<_>>(),
+            (1..=18).collect::<Vec<u8>>()
+        );
+        // A raw image cut short has only the sectors it has.
+        let short = DiskImage::from_bytes(&vec![0; 20 * 256]).unwrap();
+        assert_eq!(short.track_sectors(1, 0).unwrap().len(), 2);
+        // A new DMK disk is all ordinary, in DSKINI's interleaved order.
+        let dmk = DiskImage::new(Container::Dmk, 2, 1, 18, 256).unwrap();
+        let ids: Vec<u8> = dmk
+            .track_sectors(1, 0)
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids[..4], [1, 12, 5, 16]);
+        assert!(
+            dmk.track_sectors(1, 0)
+                .unwrap()
+                .iter()
+                .all(|s| s.is_normal())
+        );
     }
 
     #[test]
