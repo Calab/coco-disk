@@ -211,6 +211,36 @@
 //! | 3 to 11 | the directory: 9 sectors of 8 entries, 72 files at most |
 //! | 12 to 18 | not used (some tools keep a disk name in 17) |
 //!
+//! ## More than 35 tracks, and double-sided disks
+//! Disk BASIC 1.1 formats and uses 35 tracks (68 granules) whatever the drive.
+//! Other DOSes go further, and this crate follows them; the facts below come
+//! from ADOS (SpectroSystems), which patches Disk BASIC in RAM and was run in XRoar
+//! on a CoCo with its own customiser's settings (`TRKS`, `GRNS` and the drive
+//! assignments: see its `CUST.BAS`, on the ADOS disk), and from Toolshed.
+//!
+//! * **40 tracks** have 78 granules (2 for each track but the directory's).
+//!   Tracks 17's FAT and directory are where they are for 35 tracks.
+//! * **80 tracks**: ADOS formats all 80 but keeps **128 granules** (its customiser
+//!   says "you cannot get more than 128 grans"), so only the first 65 tracks
+//!   hold files, and whenever it writes the FAT sector it leaves the bytes after
+//!   the 128th zero (a blank disk, as its `DSKINI` leaves it, is all `$FF`).
+//!   Toolshed's `decb dskini -8` marks 156 granules free. Detection accepts both: a
+//!   FAT of `$FF` for 128 granules and zeros after is a disk of 128 granules, the
+//!   zero bytes never taken for free space. [`crate::Layout::RsDos80`] formats the
+//!   whole disk (156 granules free). Writes follow the same granule search as
+//!   on 35 tracks, which matched ADOS on random scenarios that filled the disk
+//!   well past track 35.
+//! * **Double-sided drives**: ADOS makes drive 2 the back of drive 0 and drive 3
+//!   the back of drive 1, and the usual convention is the same: **each side is a
+//!   disk of its own**, with its own FAT and directory on its own cylinder 17,
+//!   and its own granules. On a double-sided image the sectors are stored a
+//!   cylinder at a time, side 0 then side 1. [`crate::Volume::open`] is the front;
+//!   [`crate::Volume::open_side`] opens either, and writing to one side
+//!   leaves the other alone. (Some other DOSes use a double-sided disk as one
+//!   volume with tracks numbered up to the second side; none was found, and
+//!   nothing in the sample set is one.) Random scenarios on both sides of
+//!   40-track double-sided disks matched ADOS's drives 1 and 3.
+//!
 //! ## Granules
 //! Space is given out in granules of 9 sectors (2,304 bytes). Each track
 //! holds two: granule *g* starts at track *g* / 2 (plus 1 from granule 34

@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run --example new-disk -- NEW.DSK          # 35 tracks
 //! cargo run --example new-disk -- NEW.DSK 40       # 40 tracks
+//! cargo run --example new-disk -- NEW.DSK ds40     # two 40-track disks, one a side (also 80, ds35, ds80)
 //! cargo run --example new-disk -- NEW.DSK dragon   # DragonDOS, 40 tracks
 //! cargo run --example new-disk -- NEW.DSK dragon-ds80   # also dragon-80, dragon-ds40
 //! cargo run --example new-disk -- NEW.DSK os9      # OS-9, 35 tracks
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !(1..=3).contains(&args.len()) {
         eprintln!(
-            "usage: cargo run --example new-disk -- NEW.DSK [35|40|dragon|dragon-80|dragon-ds40|dragon-ds80|os9|os9-40|os9-ds40|os9-ds80|os9-hd:SECTORS] [NAME]"
+            "usage: cargo run --example new-disk -- NEW.DSK [35|40|80|ds35|ds40|ds80|dragon|dragon-80|dragon-ds40|dragon-ds80|os9|os9-40|os9-ds40|os9-ds80|os9-hd:SECTORS] [NAME]"
         );
         std::process::exit(2);
     }
@@ -50,6 +51,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args.get(1).map(String::as_str) {
             None | Some("35") => Layout::RsDos35,
             Some("40") => Layout::RsDos40,
+        Some("80") => Layout::RsDos80,
+        Some("ds35") => Layout::RsDosDs35,
+        Some("ds40") => Layout::RsDosDs40,
+        Some("ds80") => Layout::RsDosDs80,
             Some("dragon") => Layout::DragonDos40,
             Some("dragon-80") => Layout::DragonDos80,
             Some("dragon-ds40") => Layout::DragonDosDs40,
@@ -60,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("os9-ds80") => Layout::Os9Ds80,
             Some(hd) if hd.starts_with("os9-hd:") => Layout::Os9HardDisk(hd[7..].parse()?),
             Some(other) => return Err(format!(
-                "{other} tracks: choose 35, 40, dragon, dragon-80, dragon-ds40, dragon-ds80, os9, os9-40, os9-ds40, os9-ds80 or os9-hd:SECTORS"
+                "{other} tracks: choose 35, 40, 80, ds35, ds40, ds80, dragon, dragon-80, dragon-ds40, dragon-ds80, os9, os9-40, os9-ds40, os9-ds80 or os9-hd:SECTORS"
             )
             .into()),
         };

@@ -116,6 +116,22 @@ pub enum Layout {
     /// 40 tracks) rather than a real ROM: files are given granules with the
     /// same search as on 35 tracks, over the larger disk.
     RsDos40,
+    /// RS-DOS on 80 tracks, one side: 156 granules. Like [`Layout::RsDos40`] this
+    /// follows the DOSes that use more than the 35 tracks of Disk BASIC 1.1
+    /// (ADOS, which was run in XRoar to check it, and Toolshed): files are
+    /// given granules with the same search, over the larger disk.
+    RsDos80,
+    /// Two RS-DOS disks of 35 tracks on the two sides of one image, each with its
+    /// own FAT and directory, as double-sided drives are used by DOSes that make
+    /// the back of a drive a drive of its own (ADOS does). [`Volume::format`]
+    /// gives the front, and [`Volume::open_side`] opens the back.
+    RsDosDs35,
+    /// Two RS-DOS disks of 40 tracks on the two sides of one image: see
+    /// [`Layout::RsDosDs35`].
+    RsDosDs40,
+    /// Two RS-DOS disks of 80 tracks on the two sides of one image: see
+    /// [`Layout::RsDosDs35`] and [`Layout::RsDos80`].
+    RsDosDs80,
     /// OS-9 on 35 tracks of 18 sectors, one side, double density: 630
     /// sectors. The usual Color Computer OS-9 disk.
     Os9Ss35,
@@ -147,7 +163,12 @@ impl Layout {
     /// The file system a disk of this layout holds.
     pub fn file_system(self) -> FileSystem {
         match self {
-            Layout::RsDos35 | Layout::RsDos40 => FileSystem::RsDos,
+            Layout::RsDos35
+            | Layout::RsDos40
+            | Layout::RsDos80
+            | Layout::RsDosDs35
+            | Layout::RsDosDs40
+            | Layout::RsDosDs80 => FileSystem::RsDos,
             Layout::DragonDos40
             | Layout::DragonDos80
             | Layout::DragonDosDs40
@@ -160,13 +181,18 @@ impl Layout {
     /// 18 sectors a track.
     pub fn tracks(self) -> u32 {
         match self {
-            Layout::RsDos35 | Layout::Os9Ss35 => 35,
+            Layout::RsDos35 | Layout::RsDosDs35 | Layout::Os9Ss35 => 35,
             Layout::RsDos40
+            | Layout::RsDosDs40
             | Layout::Os9Ss40
             | Layout::Os9Ds40
             | Layout::DragonDos40
             | Layout::DragonDosDs40 => 40,
-            Layout::Os9Ds80 | Layout::DragonDos80 | Layout::DragonDosDs80 => 80,
+            Layout::Os9Ds80
+            | Layout::DragonDos80
+            | Layout::DragonDosDs80
+            | Layout::RsDos80
+            | Layout::RsDosDs80 => 80,
             Layout::Os9HardDisk(sectors) => sectors / 18,
         }
     }
@@ -174,7 +200,13 @@ impl Layout {
     /// Sides the disk has.
     pub fn sides(self) -> u32 {
         match self {
-            Layout::Os9Ds40 | Layout::Os9Ds80 | Layout::DragonDosDs40 | Layout::DragonDosDs80 => 2,
+            Layout::Os9Ds40
+            | Layout::Os9Ds80
+            | Layout::DragonDosDs40
+            | Layout::DragonDosDs80
+            | Layout::RsDosDs35
+            | Layout::RsDosDs40
+            | Layout::RsDosDs80 => 2,
             _ => 1,
         }
     }
@@ -520,6 +552,9 @@ pub struct Volume {
     fs: FileSystem,
     /// Granules on an RS-DOS disk.
     granules: u32,
+    /// The side of the image the file system is on (always 0 unless the volume
+    /// was made with [`Volume::open_side`]).
+    side: u32,
     uppercase: bool,
     overwrite: bool,
 }
@@ -543,7 +578,7 @@ impl Volume {
         if is_dragondos(image) {
             return Some((FileSystem::DragonDos, 0));
         }
-        rsdos::detect(image).map(|granules| (FileSystem::RsDos, granules))
+        rsdos::detect(image, 0).map(|granules| (FileSystem::RsDos, granules))
     }
 
     /// Open the file system on `image`. When [`Volume::detect`] finds
@@ -559,9 +594,59 @@ impl Volume {
             image,
             fs,
             granules,
+            side: 0,
             uppercase: false,
             overwrite: false,
         })
+    }
+
+    /// Open the RS-DOS disk on one side of a double-sided image, which is how
+    /// most double-sided RS-DOS disks work: each side is a disk of its own, with
+    /// its own FAT and directory on track 17 (ADOS makes drive 2 the back of drive 0
+    /// and drive 3 the back of drive 1; the sectors of the other side belong to
+    /// the other disk, and are [`SectorUse::Outside`] here). [`Volume::open`]
+    /// is the same as `open_side(image, 0)` for an RS-DOS disk.
+    ///
+    /// Fails with [`Error::UnknownFileSystem`] if that side holds no RS-DOS disk
+    /// (OS-9 and DragonDOS use both sides as one disk, so there is no
+    /// "side" of them to open).
+    ///
+    /// ```
+    /// use coco_disk::{Container, Layout, Volume};
+    ///
+    /// // A double-sided image holding two blank RS-DOS disks.
+    /// let mut front = Volume::format(Layout::RsDosDs35, Container::Jvc)?;
+    /// front.write("FRONT.TXT", b"on side 0", &Default::default())?;
+    /// let mut back = Volume::open_side(front.into_image(), 1)?;
+    /// back.write("BACK.TXT", b"on side 1", &Default::default())?;
+    /// assert_eq!(back.read("BACK.TXT")?, b"on side 1");
+    /// assert!(!back.exists("FRONT.TXT"));
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn open_side(image: DiskImage, side: u32) -> Result<Self> {
+        if side >= image.sides() {
+            return Err(Error::UnknownFileSystem(format!(
+                "the image has {} side{}, not a side {side}",
+                image.sides(),
+                if image.sides() == 1 { "" } else { "s" }
+            )));
+        }
+        let granules = rsdos::detect(&image, side)
+            .ok_or_else(|| Error::UnknownFileSystem(format!("no RS-DOS disk on side {side}")))?;
+        Ok(Self {
+            image,
+            fs: FileSystem::RsDos,
+            granules,
+            side,
+            uppercase: false,
+            overwrite: false,
+        })
+    }
+
+    /// The side of the image the file system is on: 0, unless the volume was made
+    /// by [`Volume::open_side`].
+    pub fn side(&self) -> u32 {
+        self.side
     }
 
     /// Open `image` as [`FileSystem::Raw`] whatever it holds: sectors
@@ -571,6 +656,7 @@ impl Volume {
             image,
             fs: FileSystem::Raw,
             granules: 0,
+            side: 0,
             uppercase: false,
             overwrite: false,
         }
@@ -677,7 +763,7 @@ impl Volume {
 
     fn rsdos(&self) -> Result<RsDos<'_>> {
         if self.fs == FileSystem::RsDos {
-            RsDos::open(&self.image, self.granules)
+            RsDos::open(&self.image, self.side, self.granules)
         } else {
             Err(self.no_files())
         }
@@ -753,7 +839,11 @@ impl Volume {
     /// image file holds: some end part way through a disk. RS-DOS only.
     pub fn free_granules(&self) -> Result<u32> {
         let fs = self.rsdos()?;
-        Ok(fs.free_granules(&rsdos::usable_granules(&self.image, self.granules)))
+        Ok(fs.free_granules(&rsdos::usable_granules(
+            &self.image,
+            self.side,
+            self.granules,
+        )))
     }
 
     /// Sectors free: on RS-DOS nine for each free granule; on OS-9 the
@@ -967,7 +1057,7 @@ impl Volume {
             return Ok(check::dragondos(&self.image)?.0);
         }
         self.rsdos()?;
-        Ok(check::rsdos(&self.image, self.granules)?.0)
+        Ok(check::rsdos(&self.image, self.side, self.granules)?.0)
     }
 
     /// Check the whole disk, changing nothing, and report its **damage**: what
@@ -1025,25 +1115,23 @@ impl Volume {
             return Ok(check::dragondos(&self.image)?.1);
         }
         self.rsdos()?;
-        Ok(check::rsdos(&self.image, self.granules)?.1)
+        Ok(check::rsdos(&self.image, self.side, self.granules)?.1)
     }
 
     // -- Changing files --------------------------------------------------
 
-    /// The granules files can be written to, if they can: one side, and no
-    /// more than 40 tracks, with only the granules whose sectors the image holds counted.
-    /// (Double-sided and 80-track RS-DOS disks can be read but not yet
-    /// changed.)
+    /// The granules files can be written to, if they can: no more than 80
+    /// tracks, with only the granules whose sectors the image holds counted.
     fn writable(&self) -> Result<(u32, rsdos::Usable)> {
         self.rsdos()?;
-        if self.image.sides() != 1 || self.granules > rsdos::MAX_WRITABLE_GRANULES {
+        if self.granules > rsdos::MAX_WRITABLE_GRANULES {
             return Err(Error::Unsupported(
-                "changing double-sided or 80-track RS-DOS disks (they can be read)".into(),
+                "changing an RS-DOS disk of more than 80 tracks (it can be read)".into(),
             ));
         }
         Ok((
             self.granules,
-            rsdos::usable_granules(&self.image, self.granules),
+            rsdos::usable_granules(&self.image, self.side, self.granules),
         ))
     }
 
@@ -1139,8 +1227,15 @@ impl Volume {
             ascii: if options.ascii { 0xFF } else { 0x00 },
             data,
         };
-        rsdos::plan_write(&self.image, granules, &usable, &file, self.overwrite)?
-            .apply(&mut self.image)
+        rsdos::plan_write(
+            &self.image,
+            self.side,
+            granules,
+            &usable,
+            &file,
+            self.overwrite,
+        )?
+        .apply(&mut self.image)
     }
 
     /// Would [`Volume::write`] of `len` bytes to `path` fit? `Ok(false)`
@@ -1163,7 +1258,14 @@ impl Volume {
             ascii: 0,
             data: &vec![0; len],
         };
-        match rsdos::plan_write(&self.image, granules, &usable, &file, self.overwrite) {
+        match rsdos::plan_write(
+            &self.image,
+            self.side,
+            granules,
+            &usable,
+            &file,
+            self.overwrite,
+        ) {
             Ok(_) => Ok(true),
             Err(Error::DiskFull { .. } | Error::DirectoryFull) => Ok(false),
             Err(e) => Err(e),
@@ -1191,7 +1293,7 @@ impl Volume {
         }
         let (granules, _) = self.writable()?;
         let (name, ext) = names::split(&self.path(path.as_ref()))?;
-        rsdos::plan_delete(&self.image, granules, &name, &ext)?.apply(&mut self.image)
+        rsdos::plan_delete(&self.image, self.side, granules, &name, &ext)?.apply(&mut self.image)
     }
 
     /// Give a file the name `new_name`. Fails with
@@ -1213,8 +1315,14 @@ impl Volume {
         let (granules, _) = self.writable()?;
         let old = names::split(&self.path(path.as_ref()))?;
         let new = names::split_new(&self.path(new_name.as_ref()))?;
-        rsdos::plan_rename(&self.image, granules, (&old.0, &old.1), (&new.0, &new.1))?
-            .apply(&mut self.image)
+        rsdos::plan_rename(
+            &self.image,
+            self.side,
+            granules,
+            (&old.0, &old.1),
+            (&new.0, &new.1),
+        )?
+        .apply(&mut self.image)
     }
 
     /// Make a directory (OS-9 only; RS-DOS has none). The parent must
@@ -1503,31 +1611,73 @@ mod tests {
     }
 
     #[test]
-    fn double_sided_and_other_disks_are_read_only() {
-        // An RS-DOS disk on a double-sided image can be read, not changed.
+    fn an_ados_disk_of_80_tracks_has_128_granules() {
+        // ADOS keeps 128 granules on 80 tracks and zeros in the rest of the FAT sector.
+        let mut image = Volume::format(Layout::RsDos80, Container::Raw)
+            .unwrap()
+            .into_image();
+        let mut fat = image.read_sector(17, 0, 2).unwrap().into_owned();
+        fat[128..].fill(0);
+        image.write_sector(17, 0, 2, &fat).unwrap();
+        let mut vol = Volume::open(image).unwrap();
+        assert_eq!(vol.free_granules().unwrap(), 128);
+        // a file of 127 granules fits, and the zeros stay as they are
+        vol.write(
+            "ALL.DAT",
+            &vec![1; 127 * 2304 - 100],
+            &WriteOptions::rsdos(FileType::Data, false),
+        )
+        .unwrap();
+        assert_eq!(vol.free_granules().unwrap(), 1);
+        assert_eq!(
+            &vol.image().read_sector(17, 0, 2).unwrap()[128..],
+            &[0; 128][..]
+        );
+        assert_eq!(vol.validate_strict().unwrap(), []);
+    }
+
+    #[test]
+    fn double_sided_disks_have_a_disk_on_each_side_and_80_tracks_work() {
+        // On a double-sided image each side is an RS-DOS disk of its own.
         let mut image = DiskImage::new(Container::Jvc, 40, 2, 18, 256).unwrap();
         image.fill(0xFF);
         let mut vol = Volume::open(image).unwrap();
         assert_eq!(vol.file_system(), FileSystem::RsDos);
+        assert_eq!(vol.side(), 0);
         assert!(vol.list("").unwrap().is_empty());
-        assert!(matches!(
-            vol.write("B.TXT", b"x", &WriteOptions::rsdos(FileType::Text, true)),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(matches!(vol.delete("A.TXT"), Err(Error::Unsupported(_))));
-        assert!(matches!(
-            vol.rename("A.TXT", "B.TXT"),
-            Err(Error::Unsupported(_))
-        ));
-        // So is one of 80 tracks.
-        let mut image = DiskImage::new(Container::Raw, 80, 1, 18, 256).unwrap();
-        image.fill(0xFF);
-        let mut vol = Volume::open(image).unwrap();
-        assert_eq!(vol.file_system(), FileSystem::RsDos);
-        assert!(matches!(
-            vol.write("B.TXT", b"x", &WriteOptions::rsdos(FileType::Text, true)),
-            Err(Error::Unsupported(_))
-        ));
+        let text = WriteOptions::rsdos(FileType::Text, true);
+        vol.write("FRONT.TXT", b"front", &text).unwrap();
+        let mut back = Volume::open_side(vol.into_image(), 1).unwrap();
+        assert_eq!(back.side(), 1);
+        assert!(back.list("").unwrap().is_empty());
+        back.write("BACK.TXT", &[9; 5000], &text).unwrap();
+        assert_eq!(back.validate_strict().unwrap(), []);
+        // each side has only its own files, and writing to one leaves the other
+        let front = Volume::open_side(back.image().clone(), 0).unwrap();
+        assert_eq!(front.list("").unwrap().len(), 1);
+        assert_eq!(front.read("FRONT.TXT").unwrap(), b"front");
+        assert!(!front.exists("BACK.TXT"));
+        assert_eq!(front.validate_strict().unwrap(), []);
+        assert_eq!(back.read("BACK.TXT").unwrap(), vec![9; 5000]);
+        // the sector map says the other side is not part of this disk
+        let map = back.sector_map().unwrap();
+        assert_eq!(map[(17 * 2) * 18], SectorUse::Outside); // side 0, track 17, sector 1
+        assert_eq!(map[(17 * 2 + 1) * 18 + 1], SectorUse::System); // side 1's FAT
+        // a side that isn't there, or holds no RS-DOS disk
+        assert!(Volume::open_side(back.image().clone(), 2).is_err());
+        let single = DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap();
+        assert!(Volume::open_side(single, 1).is_err());
+        // One of 80 tracks can be changed (as 40 can): 156 granules.
+        let mut vol = Volume::format(Layout::RsDos80, Container::Raw).unwrap();
+        assert_eq!(vol.free_granules().unwrap(), 156);
+        vol.write(
+            "B.TXT",
+            &[1; 5000],
+            &WriteOptions::rsdos(FileType::Text, true),
+        )
+        .unwrap();
+        assert_eq!(vol.read("B.TXT").unwrap(), vec![1; 5000]);
+        assert_eq!(vol.validate_strict().unwrap(), []);
         // A disk of no file system: no file calls at all.
         let mut raw = Volume::open_raw(DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap());
         assert!(matches!(

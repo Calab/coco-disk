@@ -68,7 +68,8 @@ dates, and `/`-separated directories), and any problems found on the disk.
 - on OS-9, make directories and set attributes, owners and dates; on
   DragonDOS, protect and unprotect files;
 - check a name before using it, and say whether a file would fit;
-- format blank disks: RS-DOS with 35 or 40 tracks; OS-9 with 35 or 40
+- format blank disks: RS-DOS with 35, 40 or 80 tracks (and double-sided: each side
+  is a disk of its own, opened with `Volume::open_side`); OS-9 with 35 or 40
   tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
   of up to 524,280 sectors; DragonDOS with 40 or 80 tracks, one side or two; in
   any container;
@@ -87,7 +88,7 @@ sector access only.
 
 Not covered: FLEX, HFE and the GIMIX native formats, single-density SDF
 tracks (no sample has one), writing
-double-sided or 80-track RS-DOS disks (they can be read),
+double-sided RS-DOS disks that are one volume across both sides (none found),
 OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
 OS-9 Level 2 allocation (disks from them are read and checked, but writes
 follow what OS-9 Level 1 does).

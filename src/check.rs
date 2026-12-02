@@ -505,17 +505,21 @@ fn sectors(first: u32, count: u32) -> String {
     }
 }
 
-/// The index of a sector of the first side, if the image has it. (A DMK
+/// The index of a sector of this side, if the image has it. (A DMK
 /// image of a protected disk can lack some, and a cut-short file the last.)
-fn present(image: &DiskImage, track: u32, sector: u32) -> Option<usize> {
-    let index = image.index_of(track, 0, sector).ok()?;
+fn present(image: &DiskImage, side: u32, track: u32, sector: u32) -> Option<usize> {
+    let index = image.index_of(track, side, sector).ok()?;
     image.read_sector_at(index).ok().map(|_| index as usize)
 }
 
 /// Check an RS-DOS disk of `granules` granules: what each sector of the
 /// image is used for, in the order of the image's sectors, and the problems.
-pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
-    let fs = RsDos::open(image, granules)?;
+pub(crate) fn rsdos(
+    image: &DiskImage,
+    side: u32,
+    granules: u32,
+) -> Result<(Vec<SectorUse>, Vec<Problem>)> {
+    let fs = RsDos::open(image, side, granules)?;
     let granules = fs.table_granules() as usize;
     let fat = fs.fat();
     let mut map = vec![SectorUse::Outside; image.sector_count() as usize];
@@ -523,7 +527,7 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
 
     // Track 17: the FAT and directory, and the sectors nothing uses.
     for s in 1..=TRACK_SECTORS {
-        if let Some(i) = present(image, DIR_TRACK, s) {
+        if let Some(i) = present(image, side, DIR_TRACK, s) {
             map[i] = match s {
                 FAT_SECTOR => SectorUse::System,
                 s if (FIRST_DIR_SECTOR..FIRST_DIR_SECTOR + DIR_SECTORS).contains(&s) => {
@@ -625,7 +629,7 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
             _ => SectorUse::Reserved,
         };
         let matters = matches!(owner, SectorUse::System | SectorUse::Directory(_));
-        if let Some(why) = unreadable(image, DIR_TRACK, 0, s, matters) {
+        if let Some(why) = unreadable(image, DIR_TRACK, side, s, matters) {
             problems.push(Problem::UnreadableSector {
                 cylinder: DIR_TRACK,
                 side: 0,
@@ -644,7 +648,8 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
         let bad: Vec<(u32, String, bool)> = (0..GRANULE_SECTORS as u32)
             .filter_map(|s| {
                 let matters = owner[g].is_some() && (s as usize) < used[g];
-                unreadable(image, track, 0, first + s, matters).map(|why| (first + s, why, matters))
+                unreadable(image, track, side, first + s, matters)
+                    .map(|why| (first + s, why, matters))
             })
             .collect();
         let use_of = match owner[g] {
@@ -676,7 +681,7 @@ pub(crate) fn rsdos(image: &DiskImage, granules: u32) -> Result<(Vec<SectorUse>,
             });
         }
         for s in 0..GRANULE_SECTORS as u32 {
-            if let Some(i) = present(image, track, first + s) {
+            if let Some(i) = present(image, side, track, first + s) {
                 map[i] = use_of.clone();
             }
         }
