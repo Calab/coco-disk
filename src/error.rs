@@ -1,0 +1,73 @@
+//! The one error type the crate returns.
+
+use std::fmt;
+
+/// Everything that can go wrong reading or changing a disk image. More
+/// kinds will be added, so a `match` needs a `_` arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The bytes aren't a disk image this crate understands; the text says
+    /// why.
+    NotAnImage(String),
+    /// A valid image, but of a kind not supported (yet), e.g. a JVC file
+    /// with a status byte before every sector.
+    Unsupported(String),
+    /// No sector with that cylinder, side and sector number on the disk.
+    SectorNotFound {
+        /// The cylinder (track) asked for, counted from 0.
+        cylinder: u32,
+        /// The side asked for, 0 or 1.
+        side: u32,
+        /// The sector number asked for (usually 1 to 18).
+        sector: u32,
+    },
+    /// Sector indexes run from 0 to one less than the disk's sector count.
+    SectorIndexOutOfRange {
+        /// The index asked for.
+        index: u32,
+        /// The disk's sector count.
+        count: u32,
+    },
+    /// Data written to a sector must be exactly the sector's length.
+    WrongSectorLength {
+        /// The sector's length.
+        expected: usize,
+        /// The length given.
+        got: usize,
+    },
+    /// The image can't be changed that way (e.g. a VDK file can't hold
+    /// more than 255 tracks); the text says why.
+    NotRepresentable(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotAnImage(why) => write!(f, "not a disk image: {why}"),
+            Error::Unsupported(what) => write!(f, "not supported: {what}"),
+            Error::SectorNotFound {
+                cylinder,
+                side,
+                sector,
+            } => write!(
+                f,
+                "no sector {sector} on track {cylinder}, side {side} of this disk"
+            ),
+            Error::SectorIndexOutOfRange { index, count } => write!(
+                f,
+                "sector index {index} is outside the disk (0 to {})",
+                count.saturating_sub(1)
+            ),
+            Error::WrongSectorLength { expected, got } => {
+                write!(f, "a sector holds {expected} bytes, but {got} were given")
+            }
+            Error::NotRepresentable(why) => write!(f, "can't be stored that way: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Shorthand for results from this crate.
+pub type Result<T> = std::result::Result<T, Error>;

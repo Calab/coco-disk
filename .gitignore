@@ -1,0 +1,6 @@
+/target
+# Private: notes, plans and tools kept off GitHub. private/tmp is scratch.
+/private
+# Real disk images from the NAS: copyrighted, so never committed. The tests
+# skip any folder that's missing.
+/samples

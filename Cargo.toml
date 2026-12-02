@@ -1,0 +1,15 @@
+[package]
+name = "coco-disk"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Steve Norton", "Claude AI"]
+description = "Read and write TRS-80 Color Computer and Dragon disk images and their file systems (RS-DOS, OS-9, DragonDOS)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Calab/coco-disk"
+readme = "README.md"
+keywords = ["coco", "trs-80", "os9", "disk-image", "retro"]
+categories = ["filesystem", "emulators", "parser-implementations"]
+include = ["src/**", "examples/**", "README.md", "LICENSE-*"]
+
+[dependencies]
