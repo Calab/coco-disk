@@ -7,21 +7,24 @@ use crate::check::{self, Problem, SectorUse};
 use crate::error::{Error, Result};
 use crate::image::{Container, DiskImage};
 use crate::names;
+use crate::os9::{self, DirItem, Fd, Os9};
 use crate::rsdos::{self, GRANULE_BYTES, RsDos};
+use crate::timestamp::Timestamp;
 
 /// The file systems this crate knows of.
 ///
 /// | | |
 /// |---|---|
 /// | [`RsDos`](FileSystem::RsDos) | Disk BASIC |
-/// | [`Os9`](FileSystem::Os9), [`DragonDos`](FileSystem::DragonDos) | Recognised, but sectors only so far |
+/// | [`Os9`](FileSystem::Os9) | OS-9: read now, write soon |
+/// | [`DragonDos`](FileSystem::DragonDos) | Recognised, but sectors only so far |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileSystem {
     /// RS-DOS, the Disk BASIC of the Tandy Color Computer.
     RsDos,
-    /// OS-9 (RBF), recognised but not supported yet: only the image's
-    /// sectors can be used.
+    /// OS-9 (RBF), as on the Color Computer (Level 1, Level 2, NitrOS-9).
+    /// Files can be listed and read; changing them comes later.
     Os9,
     /// DragonDOS, recognised but not supported yet: like
     /// [`FileSystem::Os9`].
@@ -47,6 +50,9 @@ pub struct Features {
     pub dates: bool,
     /// A volume name.
     pub volume_name: bool,
+    /// OS-9 attributes (who may read, write and execute a file), and an
+    /// owner.
+    pub attributes: bool,
     /// The most entries the directory holds, if there's a fixed limit (72
     /// on RS-DOS).
     pub max_entries: Option<u32>,
@@ -61,15 +67,18 @@ impl FileSystem {
     /// let can = FileSystem::RsDos.features();
     /// assert!(can.files && !can.directories);
     /// assert_eq!(can.max_entries, Some(72));
-    /// assert!(!FileSystem::Os9.features().files); // recognised, not supported
+    /// assert!(FileSystem::Os9.features().directories);
+    /// assert!(!FileSystem::DragonDos.features().files); // recognised, not supported
     /// ```
     pub fn features(self) -> Features {
+        let os9 = self == FileSystem::Os9;
         Features {
-            files: self == FileSystem::RsDos,
-            directories: false,
+            files: self == FileSystem::RsDos || os9,
+            directories: os9,
             locking: false,
-            dates: false,
-            volume_name: false,
+            dates: os9,
+            volume_name: os9,
+            attributes: os9,
             max_entries: (self == FileSystem::RsDos).then_some(72),
         }
     }
@@ -165,25 +174,123 @@ impl FileType {
     }
 }
 
+/// An OS-9 file's attributes: who may read, write and execute it, whether it
+/// is a directory, and whether it can be used by only one process at a time.
+///
+/// ```
+/// use coco_disk::Attributes;
+///
+/// let a = Attributes::from_byte(0xBF);
+/// assert!(a.directory() && a.owner_write() && !a.single_user());
+/// assert_eq!(a.to_string(), "d-ewrewr"); // as OS-9's `dir -e` shows it
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attributes(u8);
+
+impl Attributes {
+    /// From the byte in the file descriptor.
+    pub fn from_byte(byte: u8) -> Self {
+        Self(byte)
+    }
+
+    /// The byte for the file descriptor.
+    pub fn to_byte(self) -> u8 {
+        self.0
+    }
+
+    /// A directory.
+    pub fn directory(self) -> bool {
+        self.0 & 0x80 != 0
+    }
+
+    /// Non-sharable: one process at a time may use it.
+    pub fn single_user(self) -> bool {
+        self.0 & 0x40 != 0
+    }
+
+    /// Others (the public) may execute it.
+    pub fn public_execute(self) -> bool {
+        self.0 & 0x20 != 0
+    }
+
+    /// Others may write it.
+    pub fn public_write(self) -> bool {
+        self.0 & 0x10 != 0
+    }
+
+    /// Others may read it.
+    pub fn public_read(self) -> bool {
+        self.0 & 0x08 != 0
+    }
+
+    /// Its owner may execute it.
+    pub fn owner_execute(self) -> bool {
+        self.0 & 0x04 != 0
+    }
+
+    /// Its owner may write it.
+    pub fn owner_write(self) -> bool {
+        self.0 & 0x02 != 0
+    }
+
+    /// Its owner may read it.
+    pub fn owner_read(self) -> bool {
+        self.0 & 0x01 != 0
+    }
+}
+
+impl std::fmt::Display for Attributes {
+    /// As `dir -e` shows them: `d`, `s`, then public execute, write, read
+    /// and owner execute, write, read (`-` where an attribute is off).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (bit, letter) in [
+            (0x80, 'd'),
+            (0x40, 's'),
+            (0x20, 'e'),
+            (0x10, 'w'),
+            (0x08, 'r'),
+            (0x04, 'e'),
+            (0x02, 'w'),
+            (0x01, 'r'),
+        ] {
+            write!(f, "{}", if self.0 & bit != 0 { letter } else { '-' })?;
+        }
+        Ok(())
+    }
+}
+
 /// One entry in a directory listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DirEntry {
-    /// The name as stored, `NAME.EXT` (no dot when there's no extension):
-    /// give it back in a path to reach the entry. See
-    /// [`DirEntry::name_text`] to show it.
+    /// The name as stored: `NAME.EXT` on RS-DOS (no dot when there's no
+    /// extension), a name of up to 29 characters on OS-9. Give it back in a
+    /// path to reach the entry. See [`DirEntry::name_text`] to show it.
     pub name: Vec<u8>,
     /// File or directory.
     pub kind: EntryKind,
     /// The length in bytes.
     pub size: u32,
-    /// The sectors it takes up. Space is given out a granule (9 sectors)
-    /// at a time, so the disk uses more than this.
+    /// The sectors it takes up. On RS-DOS space is given out a granule (9
+    /// sectors) at a time, so the disk uses more than this. On OS-9 it
+    /// counts the file descriptor sector and every sector of the file's
+    /// segments, the unused ones at the end included.
     pub sectors: u32,
-    /// BASIC program, data, machine code or text.
-    pub file_type: FileType,
-    /// Marked as ASCII text (not binary or tokenised BASIC).
-    pub ascii: bool,
+    /// RS-DOS only: BASIC program, data, machine code or text.
+    pub file_type: Option<FileType>,
+    /// RS-DOS only: marked as ASCII text (not binary or tokenised BASIC).
+    pub ascii: Option<bool>,
+    /// OS-9 only: who may read, write and execute it.
+    pub attributes: Option<Attributes>,
+    /// OS-9 only: the user number of its owner.
+    pub owner: Option<u16>,
+    /// OS-9 only: when it was last changed, to the minute, if the disk's
+    /// record of it means a date.
+    pub modified: Option<Timestamp>,
+    /// OS-9 only: when it was made, to the day, if the record means a date.
+    pub created: Option<Timestamp>,
+    /// OS-9 only: the sector of its file descriptor.
+    pub descriptor: Option<u32>,
     /// The file system's records for it don't add up, so reading it will
     /// fail (and `size` is only what could be followed).
     pub damaged: bool,
@@ -343,11 +450,21 @@ impl Volume {
         if self.fs == FileSystem::RsDos {
             RsDos::open(&self.image, self.granules)
         } else {
-            Err(Error::Unsupported(format!(
-                "files on {} disks",
-                self.fs.name()
-            )))
+            Err(self.no_files())
         }
+    }
+
+    fn os9(&self) -> Result<Os9<'_>> {
+        if self.fs == FileSystem::Os9 {
+            Os9::open(&self.image)
+        } else {
+            Err(self.no_files())
+        }
+    }
+
+    /// The error for a file call on a disk with no file system we can use.
+    fn no_files(&self) -> Error {
+        Error::Unsupported(format!("files on {} disks", self.fs.name()))
     }
 
     fn path(&self, path: &[u8]) -> Vec<u8> {
@@ -358,21 +475,38 @@ impl Volume {
         }
     }
 
+    /// The disk's name: an OS-9 disk's, which may be empty. `None` on file
+    /// systems that don't keep one.
+    pub fn volume_name(&self) -> Option<Vec<u8>> {
+        Some(self.os9().ok()?.lsn0.name)
+    }
+
     /// Granules free on the disk (each 9 sectors). Counts only those the
-    /// image file holds: some end part way through a disk.
+    /// image file holds: some end part way through a disk. RS-DOS only.
     pub fn free_granules(&self) -> Result<u32> {
         let fs = self.rsdos()?;
         Ok(fs.free_granules(&rsdos::usable_granules(&self.image, self.granules)))
     }
 
-    /// Sectors free: nine for each free granule.
+    /// Sectors free: on RS-DOS nine for each free granule; on OS-9 the
+    /// sectors of the clusters the allocation bitmap shows free.
     pub fn free_sectors(&self) -> Result<u32> {
-        Ok(self.free_granules()? * 9)
+        match self.fs {
+            FileSystem::Os9 => {
+                let os9 = self.os9()?;
+                Ok(os9.free_clusters()? * os9.lsn0.cluster)
+            }
+            _ => Ok(self.free_granules()? * 9),
+        }
     }
 
-    /// Bytes free: 2,304 for each free granule.
+    /// Bytes free: 256 for each free sector (2,304 for each free RS-DOS
+    /// granule).
     pub fn free_bytes(&self) -> Result<u32> {
-        Ok(self.free_granules()? * GRANULE_BYTES as u32)
+        match self.fs {
+            FileSystem::Os9 => Ok(self.free_sectors()? * 256),
+            _ => Ok(self.free_granules()? * GRANULE_BYTES as u32),
+        }
     }
 
     fn entry_of(fs: &RsDos<'_>, e: &rsdos::Entry) -> DirEntry {
@@ -382,15 +516,76 @@ impl Volume {
             kind: EntryKind::File,
             size: extent.size as u32,
             sectors: extent.sectors as u32,
-            file_type: FileType::from_byte(e.file_type),
-            ascii: e.ascii != 0,
+            file_type: Some(FileType::from_byte(e.file_type)),
+            ascii: Some(e.ascii != 0),
+            attributes: None,
+            owner: None,
+            modified: None,
+            created: None,
+            descriptor: None,
             damaged: extent.chain.fault.is_some(),
         }
     }
 
-    /// The files on the disk, in directory order. RS-DOS has no
-    /// directories, so `dir` must be empty.
+    /// An OS-9 directory entry's listing. A descriptor that can't be read
+    /// (off the disk) gives an empty, damaged entry.
+    fn os9_entry(os9: &Os9<'_>, name: Vec<u8>, fd: Result<Fd>, descriptor: u32) -> DirEntry {
+        let mut entry = DirEntry {
+            name,
+            kind: EntryKind::File,
+            size: 0,
+            sectors: 0,
+            file_type: None,
+            ascii: None,
+            attributes: None,
+            owner: None,
+            modified: None,
+            created: None,
+            descriptor: Some(descriptor),
+            damaged: true,
+        };
+        if let Ok(fd) = fd {
+            let beyond = fd
+                .segments
+                .iter()
+                .any(|s| u64::from(s.lsn) + u64::from(s.count) > u64::from(os9.lsn0.total));
+            entry.kind = if fd.is_dir() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+            entry.size = fd.size;
+            entry.sectors = (fd.sectors() + 1).min(u64::from(u32::MAX)) as u32;
+            entry.attributes = Some(Attributes::from_byte(fd.attributes));
+            entry.owner = Some(fd.owner);
+            entry.modified = fd.modified_time();
+            entry.created = fd.created_time();
+            entry.damaged = beyond || u64::from(fd.size) > fd.sectors() * os9::SECTOR as u64;
+        }
+        entry
+    }
+
+    /// The files on the disk, in directory order. On RS-DOS, which has no
+    /// directories, `dir` must be empty; on OS-9 it is the path of a
+    /// directory (`""` or `"/"` for the root), and the `.` and `..` entries
+    /// every directory has are left out.
     pub fn list(&self, dir: impl AsRef<[u8]>) -> Result<Vec<DirEntry>> {
+        if self.fs == FileSystem::Os9 {
+            let os9 = self.os9()?;
+            let path = dir.as_ref();
+            let fd = os9.lookup(path)?;
+            if !fd.is_dir() {
+                return Err(Error::NotADirectory(
+                    String::from_utf8_lossy(path).into_owned(),
+                ));
+            }
+            return Ok(os9
+                .entries(&fd)?
+                .into_iter()
+                .filter(|e| e.name != b"." && e.name != b"..")
+                .map(|DirItem { name, fd }| Self::os9_entry(&os9, name, os9.fd(fd), fd))
+                .collect());
+        }
         if !dir.as_ref().is_empty() {
             return Err(Error::Unsupported("directories on RS-DOS disks".into()));
         }
@@ -402,8 +597,15 @@ impl Volume {
             .collect())
     }
 
-    /// The entry at `path`, without listing the whole directory.
+    /// The entry at `path`, without listing the whole directory. (On OS-9
+    /// the root directory's name is empty.)
     pub fn entry(&self, path: impl AsRef<[u8]>) -> Result<DirEntry> {
+        if self.fs == FileSystem::Os9 {
+            let os9 = self.os9()?;
+            let (name, fd) = os9.lookup_named(path.as_ref())?;
+            let lsn = fd.lsn;
+            return Ok(Self::os9_entry(&os9, name, Ok(fd), lsn));
+        }
         let fs = self.rsdos()?;
         let e = fs.find(&self.path(path.as_ref()))?;
         Ok(Self::entry_of(&fs, &e))
@@ -414,8 +616,19 @@ impl Volume {
         self.entry(path).is_ok()
     }
 
-    /// A file's contents.
+    /// A file's contents. Fails with [`Error::IsDirectory`] for an OS-9
+    /// directory.
     pub fn read(&self, path: impl AsRef<[u8]>) -> Result<Vec<u8>> {
+        if self.fs == FileSystem::Os9 {
+            let os9 = self.os9()?;
+            let fd = os9.lookup(path.as_ref())?;
+            if fd.is_dir() {
+                return Err(Error::IsDirectory(
+                    String::from_utf8_lossy(path.as_ref()).into_owned(),
+                ));
+            }
+            return os9.read(&fd);
+        }
         let fs = self.rsdos()?;
         let e = fs.find(&self.path(path.as_ref()))?;
         fs.read(&e)
@@ -449,6 +662,9 @@ impl Volume {
     /// # Ok::<(), coco_disk::Error>(())
     /// ```
     pub fn sector_map(&self) -> Result<Vec<SectorUse>> {
+        if self.fs == FileSystem::Os9 {
+            return Err(Error::Unsupported("checking OS-9 disks (not yet)".into()));
+        }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.0)
     }
@@ -471,6 +687,9 @@ impl Volume {
     /// # Ok::<(), coco_disk::Error>(())
     /// ```
     pub fn validate(&self) -> Result<Vec<Problem>> {
+        if self.fs == FileSystem::Os9 {
+            return Err(Error::Unsupported("checking OS-9 disks (not yet)".into()));
+        }
         self.rsdos()?;
         Ok(check::rsdos(&self.image, self.granules)?.1)
     }
@@ -482,6 +701,9 @@ impl Volume {
     /// (Double-sided and 80-track RS-DOS disks can be read but not yet
     /// changed.)
     fn writable(&self) -> Result<(u32, rsdos::Usable)> {
+        if self.fs == FileSystem::Os9 {
+            return Err(Error::Unsupported("changing OS-9 disks (not yet)".into()));
+        }
         self.rsdos()?;
         if self.image.sides() != 1 || self.granules > rsdos::MAX_WRITABLE_GRANULES {
             return Err(Error::Unsupported(
@@ -614,30 +836,11 @@ impl Volume {
     }
 }
 
-/// OS-9: the root directory's first sector, found from LSN 0, begins with
-/// the entries for `..` and `.` (their last characters have the high bit
-/// set).
+/// OS-9: LSN 0 describes a disk, and the root directory's first sector
+/// begins with the entries for `..` and `.` (their last characters have
+/// the top bit set).
 fn is_os9(image: &DiskImage) -> bool {
-    if image.sector_size() != 256 {
-        return false;
-    }
-    let u24 = |b: &[u8]| (usize::from(b[0]) << 16) | (usize::from(b[1]) << 8) | usize::from(b[2]);
-    let sector = |lsn: usize| {
-        u32::try_from(lsn)
-            .ok()
-            .and_then(|n| image.sector_at(n).ok())
-    };
-    let Some(lsn0) = sector(0).filter(|s| s.len() == 256) else {
-        return false;
-    };
-    let Some(fd) = sector(u24(&lsn0[8..11])).filter(|s| s.len() == 256) else {
-        return false;
-    };
-    // The file descriptor's first segment is where the directory starts.
-    let Some(dir) = sector(u24(&fd[16..19])).filter(|s| s.len() == 256) else {
-        return false;
-    };
-    dir[0] == 0x2E && dir[1] == 0xAE && dir[32] == 0xAE
+    Os9::open(image).is_ok_and(|os9| os9.root_looks_right())
 }
 
 /// DragonDOS: the first bitmap sector, on track 20, ends with the tracks
@@ -675,11 +878,11 @@ mod tests {
         let list = vol.list("").unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, b"HELLO.BAS");
-        assert_eq!(list[0].file_type, FileType::Basic);
-        assert!(!list[0].ascii);
+        assert_eq!(list[0].file_type, Some(FileType::Basic));
+        assert_eq!(list[0].ascii, Some(false));
         assert_eq!(list[1].name_text(), "NOTES.TXT");
         assert_eq!((list[1].size, list[1].sectors), (9, 1));
-        assert!(list[1].ascii && !list[1].damaged);
+        assert!(list[1].ascii == Some(true) && !list[1].damaged);
         assert_eq!(vol.read("NOTES.TXT").unwrap(), b"some text");
         assert_eq!(vol.read_range("NOTES.TXT", 5..100).unwrap(), b"text");
         assert_eq!(vol.read_range("NOTES.TXT", 50..60).unwrap(), b"");
@@ -752,8 +955,14 @@ mod tests {
             assert_eq!(again.read("A.BAS").unwrap(), b"abc");
             assert_eq!(again.read("B.DAT").unwrap(), vec![7; 3000]);
             let list = again.list("").unwrap();
-            assert_eq!((list[0].file_type, list[0].ascii), (FileType::Basic, false));
-            assert_eq!((list[1].file_type, list[1].ascii), (FileType::Data, true));
+            assert_eq!(
+                (list[0].file_type, list[0].ascii),
+                (Some(FileType::Basic), Some(false))
+            );
+            assert_eq!(
+                (list[1].file_type, list[1].ascii),
+                (Some(FileType::Data), Some(true))
+            );
         }
     }
 
@@ -849,5 +1058,99 @@ mod tests {
             raw.write("A.TXT", FileType::Text, true, b"x"),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    fn os9_volume() -> Volume {
+        use crate::os9::tests::{Node, build};
+        Volume::open(build(vec![
+            ("hello", Node::File(b"hello, world".to_vec(), 0x0B, 1)),
+            (
+                "Games",
+                Node::Dir(vec![
+                    (
+                        "Big",
+                        Node::File((0..1000u32).map(|i| (i % 251) as u8).collect(), 0x0B, 3),
+                    ),
+                    (
+                        "deep",
+                        Node::Dir(vec![("x", Node::File(b"x".to_vec(), 0x03, 1))]),
+                    ),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn os9_disks_are_listed_and_read() {
+        let vol = os9_volume();
+        assert_eq!(vol.file_system(), FileSystem::Os9);
+        let can = vol.features();
+        assert!(can.files && can.directories && can.dates && can.attributes && can.volume_name);
+        assert_eq!(vol.volume_name(), Some(b"TEST".to_vec()));
+
+        // The root, without the `.` and `..` every directory has.
+        let root = vol.list("").unwrap();
+        let names: Vec<String> = root.iter().map(DirEntry::name_text).collect();
+        assert_eq!(names, ["hello", "Games"]);
+        assert_eq!(vol.list("/").unwrap().len(), 2);
+        let hello = &root[0];
+        assert_eq!((hello.kind, hello.size), (EntryKind::File, 12));
+        assert_eq!(hello.attributes.unwrap().to_string(), "----r-wr");
+        assert!(root[1].is_dir() && root[1].attributes.unwrap().directory());
+        assert_eq!(hello.owner, Some(7));
+        assert_eq!(hello.modified.unwrap().to_string(), "1998-03-14 16:20:00");
+        assert_eq!(hello.created.unwrap().to_string(), "1998-03-14 00:00:00");
+        assert_eq!((hello.file_type, hello.ascii), (None, None));
+        assert_eq!(hello.sectors, 2); // the descriptor and one sector
+        assert!(!hello.damaged && hello.descriptor.is_some());
+
+        // Paths: case doesn't matter; the entry has the name it was made with.
+        assert_eq!(vol.read("HELLO").unwrap(), b"hello, world");
+        assert_eq!(vol.read("/games/deep/X").unwrap(), b"x");
+        assert_eq!(vol.entry("GAMES/big").unwrap().name_text(), "Big");
+        assert_eq!(vol.entry("games/BIG").unwrap().size, 1000);
+        assert_eq!(
+            vol.read_range("games/big", 250..254).unwrap(),
+            [250, 0, 1, 2]
+        );
+        assert!(vol.exists("Games/deep") && !vol.exists("Games/nope"));
+        let inside = vol.list("games").unwrap();
+        assert_eq!(
+            inside.iter().map(DirEntry::name_text).collect::<Vec<_>>(),
+            ["Big", "deep"]
+        );
+        assert_eq!(vol.entry("").unwrap().name, b"");
+    }
+
+    #[test]
+    fn os9_path_errors() {
+        let vol = os9_volume();
+        assert!(matches!(vol.read("Games"), Err(Error::IsDirectory(_))));
+        assert!(matches!(vol.list("hello"), Err(Error::NotADirectory(_))));
+        assert!(matches!(vol.read("hello/x"), Err(Error::NotADirectory(_))));
+        assert!(matches!(vol.read("nope"), Err(Error::NotFound(_))));
+        // Not written yet.
+        let mut vol = os9_volume();
+        assert!(matches!(
+            vol.write("new", FileType::Data, false, b"x"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(vol.delete("hello"), Err(Error::Unsupported(_))));
+        assert!(matches!(vol.validate(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn os9_free_space_is_counted_from_the_bitmap() {
+        let vol = os9_volume();
+        let free = vol.free_sectors().unwrap();
+        assert!(free > 560 && free < 624, "{free}");
+        assert_eq!(vol.free_bytes().unwrap(), free * 256);
+        // RS-DOS's granules aren't an OS-9 notion.
+        assert!(vol.free_granules().is_err());
+        assert_eq!(vol.volume_name().unwrap(), b"TEST");
+        // An RS-DOS disk has no volume name.
+        let rsdos = Volume::open(build(&[])).unwrap();
+        assert_eq!(rsdos.volume_name(), None);
     }
 }

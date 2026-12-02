@@ -300,3 +300,107 @@ fn dmk_samples_protection_report() {
         }
     }
 }
+
+/// FNV-1a, a hash simple enough to match in a script.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Write every OS-9 sample's whole directory tree to `private/tmp/os9dump/`,
+/// one line per file: path, owner, date, attributes, descriptor sector,
+/// size, and a hash of its contents. `private/tools/xcheck_os9.py` compares
+/// them with what Toolshed's `os9` tool says.
+#[test]
+#[ignore = "writes files for private/tools/xcheck_os9.py"]
+fn dump_os9_listings() {
+    use coco_disk::{FileSystem, Volume};
+    fn walk(vol: &Volume, dir: &str, out: &mut String) {
+        for e in vol.list(dir).unwrap() {
+            let path = format!("{dir}/{}", e.name_text());
+            let owner = e.owner.unwrap_or(0);
+            let date = e.modified.map_or(String::new(), |t| {
+                format!(
+                    "{:04}/{:02}/{:02} {:02}{:02}",
+                    t.year, t.month, t.day, t.hour, t.minute
+                )
+            });
+            let hash = if e.is_dir() {
+                String::new()
+            } else {
+                match vol.read(&path) {
+                    Ok(data) => format!("{:016x}", fnv(&data)),
+                    Err(err) => format!("ERR:{err}"),
+                }
+            };
+            out.push_str(&format!(
+                "{path}\t{}.{}\t{date}\t{}\t{:X}\t{}\t{hash}\n",
+                owner >> 8,
+                owner & 0xFF,
+                e.attributes.map(|a| a.to_string()).unwrap_or_default(),
+                e.descriptor.unwrap_or(0),
+                e.size,
+            ));
+            if e.is_dir() && !e.damaged {
+                walk(vol, &path, out);
+            }
+        }
+    }
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("private/tmp/os9dump");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::Os9 {
+            continue;
+        }
+        let mut out = String::new();
+        walk(&vol, "", &mut out);
+        std::fs::write(out_dir.join(format!("{name}.tsv")), out).unwrap();
+    }
+}
+
+/// Every file of every OS-9 sample reads, and none is called damaged: the
+/// truncated Becker images only lack sectors nothing uses.
+#[test]
+fn samples_os9_read_everything() {
+    use coco_disk::{FileSystem, Volume};
+    fn walk(vol: &Volume, dir: &str, files: &mut usize, dirs: &mut usize, name: &str) {
+        for e in vol.list(dir).unwrap() {
+            let path = format!("{dir}/{}", e.name_text());
+            assert!(!e.damaged, "{name}: {path} is damaged");
+            if e.is_dir() {
+                *dirs += 1;
+                walk(vol, &path, files, dirs, name);
+            } else {
+                *files += 1;
+                let data = vol
+                    .read(&path)
+                    .unwrap_or_else(|err| panic!("{name}: {path}: {err}"));
+                assert_eq!(data.len(), e.size as usize, "{name}: {path}");
+            }
+        }
+    }
+    let (mut disks, mut files, mut dirs) = (0, 0, 0);
+    for (name, bytes) in samples() {
+        let Ok(image) = DiskImage::from_bytes(&bytes) else {
+            continue;
+        };
+        let vol = Volume::open(image).unwrap();
+        if vol.file_system() != FileSystem::Os9 {
+            continue;
+        }
+        disks += 1;
+        walk(&vol, "", &mut files, &mut dirs, &name);
+        // Free space is a sensible number: not more than the disk.
+        assert!(
+            vol.free_sectors().unwrap() <= vol.image().sector_count().max(524_268),
+            "{name}"
+        );
+    }
+    println!("{disks} OS-9 disks: {dirs} directories, {files} files, all read");
+    assert!(disks >= 60 && files > 1000);
+}

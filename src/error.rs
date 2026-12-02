@@ -45,6 +45,12 @@ pub enum Error {
     NotFound(String),
     /// A file of that name is already there.
     AlreadyExists(String),
+    /// A directory was given where a file is needed (e.g. to read it).
+    IsDirectory(String),
+    /// A file was given where a directory is needed (e.g. in a path).
+    NotADirectory(String),
+    /// Not a date and time the file system can store.
+    BadDate(String),
     /// The name breaks the file system's rules; the text says how.
     BadName(String),
     /// Not enough free space for the file. RS-DOS gives space out in
@@ -87,6 +93,9 @@ impl fmt::Display for Error {
             Error::Damaged(why) => write!(f, "damaged: {why}"),
             Error::NotFound(name) => write!(f, "{name} not found"),
             Error::AlreadyExists(name) => write!(f, "{name} already exists"),
+            Error::IsDirectory(name) => write!(f, "{name} is a directory"),
+            Error::NotADirectory(name) => write!(f, "{name} is not a directory"),
+            Error::BadDate(when) => write!(f, "bad date: {when}"),
             Error::BadName(why) => write!(f, "bad name: {why}"),
             Error::DiskFull { needed, free } => {
                 write!(f, "disk full: {needed} granules needed, {free} free")

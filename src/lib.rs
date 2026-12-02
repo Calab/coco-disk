@@ -15,10 +15,13 @@ mod error;
 pub mod formats;
 mod image;
 mod names;
+mod os9;
 mod rsdos;
+mod timestamp;
 mod volume;
 
 pub use check::{Problem, SectorUse};
 pub use error::{Error, Result};
 pub use image::{Container, Crc, DiskImage, SectorInfo};
-pub use volume::{DirEntry, EntryKind, Features, FileSystem, FileType, Layout, Volume};
+pub use timestamp::Timestamp;
+pub use volume::{Attributes, DirEntry, EntryKind, Features, FileSystem, FileType, Layout, Volume};

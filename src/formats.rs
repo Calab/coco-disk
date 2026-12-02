@@ -273,3 +273,73 @@
 //! these problems: copy-protected ones mark granules used on purpose, and a
 //! FLEX disk made to boot from Disk BASIC fills the FAT with its own
 //! data. Reporting them changes nothing.
+//!
+//! # OS-9 (RBF)
+//!
+//! The Random Block File manager's disks, as made by OS-9 Level 1, Level 2
+//! and NitrOS-9 on the Color Computer, floppy or hard disk. Sectors are 256
+//! bytes and are addressed by *logical sector number* (LSN), counted from 0.
+//! On every disk this crate reads, track 0 holds as many sectors as the
+//! others, so an LSN is the sector's index in the image
+//! ([`crate::DiskImage::read_sector_at`]), whether the image is raw, JVC,
+//! VDK or DMK, and for a double-sided disk whatever the order of its sides,
+//! which is track by track, side 0 then side 1. (A disk whose track 0 has
+//! a different number of sectors, as on some non-Color Computer systems,
+//! isn't supported.) An image file can be shorter than the disk it
+//! describes: the Becker and DriveWire images of large virtual disks hold
+//! only as many sectors as are in use.
+//!
+//! ## LSN 0, the identification sector
+//! | Offset | Name | Meaning |
+//! |---|---|---|
+//! | 0–2 | DD.TOT | sectors on the disk |
+//! | 3 | DD.TKS | sectors a track, as OS-9's `format` wrote it |
+//! | 4–5 | DD.MAP | bytes in the allocation bitmap |
+//! | 6–7 | DD.BIT | sectors in a cluster, the unit of allocation (nearly always 1) |
+//! | 8–10 | DD.DIR | the root directory's file descriptor sector (2 on a floppy, usually) |
+//! | 11–12 | DD.OWN | the disk's owner |
+//! | 13 | DD.ATT | the disk's attributes |
+//! | 14–15 | DD.DSK | a disk ID |
+//! | 16 | DD.FMT | bit 0 two sides, bit 1 double density, bit 2 96 tpi |
+//! | 17–18 | DD.SPT | sectors a track |
+//! | 21–23 | DD.BT | the first sector of the boot file (`OS9Boot`) |
+//! | 24–25 | DD.BSZ | the boot file's size in bytes |
+//! | 26–30 | DD.DAT | when the disk was made: year from 1900, month, day, hour, minute |
+//! | 31–62 | DD.NAM | the disk's name, its last character with the top bit set |
+//! | 63– | DD.OPT | the device's path options (sides, cylinders, `T0S` sectors on track 0, `SAS` segment allocation size, interleave) |
+//!
+//! ## The allocation bitmap
+//! From LSN 1, `DD.MAP` bytes (a 134 MB hard disk's is 65,534 bytes, 256
+//! sectors). One bit for each cluster, the most significant bit of byte 0
+//! being cluster 0; a set bit is in use. Only the first `DD.TOT` ÷ `DD.BIT`
+//! bits, or as many as the bitmap holds if fewer, are part of the map. This
+//! crate's count of free space agrees with Toolshed's on every sample disk.
+//!
+//! ## A file descriptor sector
+//! | Offset | Name | Meaning |
+//! |---|---|---|
+//! | 0 | FD.ATT | attributes: bit 7 directory, 6 non-sharable, 5 public execute, 4 public write, 3 public read, 2 execute, 1 write, 0 read (written `d s e w r e w r`, as `dir -e` shows) |
+//! | 1–2 | FD.OWN | the owner's user number |
+//! | 3–7 | FD.DAT | when last changed: year from 1900, month, day, hour, minute |
+//! | 8 | FD.LNK | links to it |
+//! | 9–12 | FD.SIZ | the file's size in bytes |
+//! | 13–15 | FD.DCR | when it was made: year from 1900, month, day |
+//! | 16– | FD.SEG | up to 48 segments of 5 bytes: first sector (3 bytes), sectors (2 bytes) |
+//!
+//! A file's bytes are its segments in order, up to `FD.SIZ`. The list ends
+//! at the first segment starting at sector 0. A disk's dates mean nothing when
+//! the month or day is 0; a system with no clock gives files the date
+//! 2002/08/01 (as OS-9 Level 1 v2.01 does).
+//!
+//! ## Directories
+//! A directory is a file of 32-byte entries: 29 bytes of name, its last
+//! character with the top bit set, then the 3-byte sector of the file's
+//! descriptor. A deleted or unused entry starts with a zero byte. The first
+//! two entries are `..` and `.`; the root's `..` is the root. Paths are
+//! names between `/`, and names are compared without regard to case.
+//!
+//! ## Telling it from other disks
+//! A disk is taken to be OS-9 when LSN 0 describes one (a cluster of a power
+//! of two sectors, a root directory within the disk) and the first sector of
+//! the root directory begins with the entries for `..` and `.`. OS-9 is
+//! tested for before RS-DOS and DragonDOS.
