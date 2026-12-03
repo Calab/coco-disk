@@ -12,6 +12,6 @@ keywords = ["coco", "trs-80", "os9", "disk-image", "retro"]
 categories = ["filesystem", "emulators", "parser-implementations"]
 # What a user of the library needs: the code, the examples and the docs.
 # (The tests need sample images and tools that aren't in the repository.)
-include = ["src/**", "examples/**", "README.md", "LICENSE-*"]
+include = ["/src/**", "/examples/**", "/README.md", "/LICENSE-*"]
 
 [dependencies]
