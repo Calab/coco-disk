@@ -44,13 +44,8 @@ questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
   `src/formats.rs` and `private/PLAN.md`.
 
 ## To do (next release)
-- Done, released in 0.2.0: `Volume::open_volume(image, n)` opens disk `n` in one
-  call (makes a raw image two-sided itself when `volumes` says 2; falls back
-  to `Volume::open` for a one-disk image). Still to do: drop the
-  `open_side` workaround in `apps/edit-coco/src/disk.rs` (Edit CoCo, at
-  `~/Coding/edit-coco`) once this is released. cbm-disk and atari-disk
-  checked: no equivalent (a D71 is one disk over both sides; Atari has no
-  sides), so nothing to port.
+- Nothing queued. (0.2.0 added `Volume::open_volume`; Edit CoCo uses it.
+  cbm-disk and atari-disk have no equivalent, so nothing to port.)
 
 ## Samples
 - NAS: `/mnt/NAS_Storage/Retro Computing & Emulation/TRS-80 Coco; Dragon/`
