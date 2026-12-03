@@ -4,10 +4,10 @@ A standalone Rust library for TRS-80 Color Computer (and Dragon) disk
 images and their file systems: RS-DOS (Disk BASIC), OS-9 RBF and
 DragonDOS. Built the same way as cbm-disk (`~/Coding/cbm-disk`) and
 atari-disk (`~/Coding/atari-disk`): same design, new code. Started
-2026-12-02. Licence MIT OR Apache-2.0. Repo (to create):
-github.com/Calab/coco-disk. Research, plan and open questions are in
-`private/PLAN.md`; once code exists, disk-format facts go in
-`src/formats.rs`.
+2026-12-02. Licence MIT OR Apache-2.0. Repo: github.com/Calab/coco-disk
+(not published to crates.io until cbm-disk and atari-disk have been updated
+from what was learned here, and published). Research, plan and open
+questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
 
 ## Working with Steve
 - Steve Norton is the author, new to Rust: explain cargo steps plainly.
@@ -29,11 +29,18 @@ github.com/Calab/coco-disk. Research, plan and open questions are in
   sibling crates too.
 - Mimic the real machines: XRoar (Disk BASIC, DragonDOS) and the
   NitrOS-9 / OS-9 tools are the references.
-- Scope: containers raw/JVC, VDK, DMK; file systems RS-DOS, OS-9 RBF
-  (including hard-drive images), DragonDOS (included if it doesn't hold
-  things up). FLEX not planned.
-- OS-9 write support is a goal before the first publish, but not needed
-  at the start: phase 1 is containers + RS-DOS read/write.
+- Scope (done): containers raw/JVC, VDK, DMK, SDF (CocoSDC); file systems
+  RS-DOS (35/40/80 tracks, each side of a double-sided image a disk of its
+  own: `Volume::open_side`), OS-9 RBF (floppies and hard-disk images, read,
+  write, format) and DragonDOS (40/80 tracks, one or two sides). FLEX is
+  recognised only; HFE and GIMIX-native are not planned.
+- Every write and format is checked against the real thing run in XRoar
+  where one exists (`tests/xroar.rs` Disk BASIC, `tests/os9_oracle.rs` OS-9
+  Level 1, `tests/dragondos_oracle.rs` the DragonDOS ROMs,
+  `tests/ados_oracle.rs` ADOS for 80-track and double-sided RS-DOS); those
+  tests are `#[ignore]` and need `private/tools/*` and ROMs under
+  `private/tmp/` (not published). Reference ROM versions and quirks are in
+  `src/formats.rs` and `private/PLAN.md`.
 
 ## Samples
 - NAS: `/mnt/NAS_Storage/Retro Computing & Emulation/TRS-80 Coco; Dragon/`

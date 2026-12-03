@@ -8,8 +8,8 @@ A Rust library for TRS-80 Color Computer (and Dragon) disk images: raw
 It behaves like the real machines: new files get their sectors the way
 Disk BASIC, OS-9 and DragonDOS choose them, and disks it writes have been
 checked in XRoar against the real Disk BASIC ROM, the real OS-9 and the
-real DragonDOS ROMs (sector for sector against what they write, DMK
-tracks included).
+real DragonDOS ROMs, and ADOS for 80-track and double-sided RS-DOS (sector
+for sector against what they write, DMK tracks included for RS-DOS).
 
 **Status:** work in progress, not yet published. RS-DOS, OS-9 and
 DragonDOS are done. The API may still change before 1.0. Needs Rust
@@ -87,8 +87,8 @@ converted to SDF and back (`DiskImage::convert`). **FLEX** disks are recognised,
 sector access only.
 
 Not covered: FLEX, HFE and the GIMIX native formats, single-density SDF
-tracks (no sample has one), writing
-double-sided RS-DOS disks that are one volume across both sides (none found),
+tracks (no sample has one), double-sided RS-DOS disks that are one volume
+across both sides (none found),
 OS-9 clusters of more than one sector when making a disk, and NitrOS-9 or
 OS-9 Level 2 allocation (disks from them are read and checked, but writes
 follow what OS-9 Level 1 does).
@@ -130,9 +130,9 @@ they write, and details found on real disks.
 `cargo test` runs the built-in tests. The tests in `tests/samples.rs`
 also read real disk images from `samples/`. Those images are
 copyrighted, so they aren't in the repository, and a missing folder is
-skipped. The tests in `tests/xroar.rs`, `tests/os9_oracle.rs` and
-`tests/dragondos_oracle.rs` replay random changes on the real Disk BASIC,
-OS-9 and DragonDOS running in XRoar and compare the disks; they need XRoar, its ROMs and some tools that aren't
+skipped. The tests in `tests/xroar.rs`, `tests/os9_oracle.rs`,
+`tests/dragondos_oracle.rs` and `tests/ados_oracle.rs` replay random changes on
+the real Disk BASIC, OS-9, DragonDOS and ADOS running in XRoar and compare the disks; they need XRoar, its ROMs and some tools that aren't
 in the repository, so they are ignored unless asked for.
 
 ## Support

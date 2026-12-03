@@ -15,9 +15,10 @@ Please open a GitHub issue. The most useful reports include:
 ## Feature requests
 
 Please open an issue. The scope is deliberate: TRS-80 Color Computer and
-Dragon disk images, with RS-DOS, OS-9 (RBF) and DragonDOS file systems,
-behaving like the real machines. A request outside that scope may be
-declined.
+Dragon disk images (raw, JVC, VDK, DMK and CocoSDC SDF files), with RS-DOS,
+OS-9 (RBF) and DragonDOS file systems, behaving like the real machines.
+FLEX, HFE and the GIMIX native formats are not planned. A request outside
+that scope may be declined.
 
 ## Pull requests
 
