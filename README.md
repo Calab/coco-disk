@@ -71,7 +71,7 @@ dates, and `/`-separated directories), and any problems found on the disk.
   DragonDOS, protect and unprotect files;
 - check a name before using it, and say whether a file would fit;
 - format blank disks: RS-DOS with 35, 40 or 80 tracks (and double-sided: each side
-  is a disk of its own: `Volume::volumes` counts them, `Volume::open_side` opens one); OS-9 with 35 or 40
+  is a disk of its own: `Volume::volumes` counts them, `Volume::open_volume` opens one); OS-9 with 35 or 40
   tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
   of up to 524,280 sectors; DragonDOS with 40 or 80 tracks, one side or two; in
   any container;

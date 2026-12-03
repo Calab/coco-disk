@@ -721,6 +721,43 @@ impl Volume {
         })
     }
 
+    /// Open disk `n` of an image in one call: the one to use for a file you have
+    /// just read. [`Volume::volumes`] says how many there are. When it is 2 (a
+    /// double-sided image with an RS-DOS disk on each side) the image is made
+    /// double-sided if it is raw and doesn't say, and disk `n` is the RS-DOS disk
+    /// on side `n`. Otherwise there is one disk, `n` must be 0, and it is opened
+    /// as [`Volume::open`] does (so OS-9 and DragonDOS, which use both sides as
+    /// one disk, work too).
+    ///
+    /// ```
+    /// use coco_disk::{Container, DiskImage, Layout, Volume};
+    ///
+    /// let two = Volume::format(Layout::RsDosDs35, Container::Raw)?.into_image();
+    /// // Read back from a file, a raw image knows nothing of its sides.
+    /// let two = DiskImage::from_bytes(&two.to_bytes())?;
+    /// for n in 0..Volume::volumes(&two) {
+    ///     let mut vol = Volume::open_volume(two.clone(), n)?;
+    ///     vol.write("HELLO.TXT", b"hi", &Default::default())?;
+    ///     assert_eq!(vol.side(), n);
+    /// }
+    /// assert!(Volume::open_volume(two, 2).is_err());
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn open_volume(image: DiskImage, n: u32) -> Result<Self> {
+        let volumes = Self::volumes(&image);
+        if n >= volumes {
+            return Err(Error::UnknownFileSystem(format!(
+                "the image has {volumes} disk{}, not a disk {n}",
+                if volumes == 1 { "" } else { "s" }
+            )));
+        }
+        if volumes == 1 {
+            return Self::open(image);
+        }
+        let image = Self::two_sided(&image).unwrap_or(image);
+        Self::open_side(image, n)
+    }
+
     /// The side of the image the file system is on: 0, unless the volume was made
     /// by [`Volume::open_side`].
     pub fn side(&self) -> u32 {
@@ -1888,5 +1925,39 @@ mod tests {
         let two = reread(one(Layout::RsDosDs35, Container::Raw));
         assert_eq!(two.sides(), 1);
         assert_eq!(Volume::open_side(two, 1).unwrap().side(), 1);
+    }
+
+    #[test]
+    fn open_volume_opens_either_disk_in_one_call() {
+        let reread = |image: DiskImage| DiskImage::from_bytes(&image.to_bytes()).unwrap();
+        let text = WriteOptions::rsdos(FileType::Text, true);
+        let mut front = Volume::format(Layout::RsDosDs35, Container::Raw).unwrap();
+        front.write("A.TXT", b"a", &text).unwrap();
+        let mut back = Volume::open_side(front.into_image(), 1).unwrap();
+        back.write("B.TXT", b"b", &text).unwrap();
+        let two = reread(back.into_image());
+        assert_eq!(two.sides(), 1);
+        let v0 = Volume::open_volume(two.clone(), 0).unwrap();
+        assert_eq!(
+            (v0.side(), v0.exists("A.TXT"), v0.exists("B.TXT")),
+            (0, true, false)
+        );
+        let v1 = Volume::open_volume(two.clone(), 1).unwrap();
+        assert_eq!(
+            (v1.side(), v1.exists("A.TXT"), v1.exists("B.TXT")),
+            (1, false, true)
+        );
+        assert!(Volume::open_volume(two, 2).is_err());
+        // One disk: n must be 0, and OS-9 opens whole.
+        let os9 = reread(
+            Volume::format(Layout::Os9Ds40, Container::Raw)
+                .unwrap()
+                .into_image(),
+        );
+        assert_eq!(
+            Volume::open_volume(os9.clone(), 0).unwrap().fs,
+            FileSystem::Os9
+        );
+        assert!(Volume::open_volume(os9, 1).is_err());
     }
 }

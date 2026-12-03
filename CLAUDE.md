@@ -44,18 +44,13 @@ questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
   `src/formats.rs` and `private/PLAN.md`.
 
 ## To do (next release)
-- **One call for the number of sides.** Edit CoCo has to do three things
-  to open a raw two-sided RS-DOS image: ask `Volume::volumes(&image)`,
-  call `image.set_sides(2)` itself when it says 2 (a raw image doesn't
-  record its sides, and `open_side(image, 0)` still reads side 0 as
-  single-sided), then `Volume::open_side`. Make that one call, e.g. an
-  image that knows its sides after `DiskImage::from_bytes` (guessing as
-  `volumes` does), or `Volume::open_volume(image, n)` that does the
-  `set_sides` itself for side 0 as well as 1. Blank raw disks are
-  ambiguous (80 tracks of one side or 40 of two): see the size rule in
-  `Volume::volumes`. Then drop the workaround in
-  `apps/edit-coco/src/disk.rs` (`open_side`) and tell cbm-disk and
-  atari-disk about the idea.
+- Done, unreleased: `Volume::open_volume(image, n)` opens disk `n` in one
+  call (makes a raw image two-sided itself when `volumes` says 2; falls back
+  to `Volume::open` for a one-disk image). Still to do: drop the
+  `open_side` workaround in `apps/edit-coco/src/disk.rs` (Edit CoCo, at
+  `~/Coding/edit-coco`) once this is released. cbm-disk and atari-disk
+  checked: no equivalent (a D71 is one disk over both sides; Atari has no
+  sides), so nothing to port.
 
 ## Samples
 - NAS: `/mnt/NAS_Storage/Retro Computing & Emulation/TRS-80 Coco; Dragon/`
