@@ -11,7 +11,7 @@ checked in XRoar against the real Disk BASIC ROM, the real OS-9 and the
 real DragonDOS ROMs, and ADOS for 80-track and double-sided RS-DOS (sector
 for sector against what they write, DMK tracks included for RS-DOS).
 
-**Status:** version 0.1.0, on GitHub (not on crates.io yet). RS-DOS, OS-9
+**Status:** version 0.2.0, on GitHub (not on crates.io yet). RS-DOS, OS-9
 and DragonDOS are done. The API may still change before 1.0. Needs Rust
 1.88 or later.
 
@@ -25,10 +25,10 @@ Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-coco-disk = { git = "https://github.com/Calab/coco-disk", tag = "v0.1.0" }
+coco-disk = { git = "https://github.com/Calab/coco-disk", tag = "v0.2.0" }
 ```
 
-(Once it is on crates.io: `coco-disk = "0.1"`.)
+(Once it is on crates.io: `coco-disk = "0.2"`.)
 
 Then:
 

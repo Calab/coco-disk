@@ -5,7 +5,7 @@ images and their file systems: RS-DOS (Disk BASIC), OS-9 RBF and
 DragonDOS. Built the same way as cbm-disk (`~/Coding/cbm-disk`) and
 atari-disk (`~/Coding/atari-disk`): same design, new code. Started
 2026-12-02. Licence MIT OR Apache-2.0. Repo: github.com/Calab/coco-disk
-(0.1.0 released on GitHub 2026-12-02, tag v0.1.0; not on crates.io until
+(0.1.0 released on GitHub 2026-12-02, 0.2.0 on 2026-12-03 with `open_volume`; not on crates.io until
 cbm-disk and atari-disk have been updated from what was learned here, and
 published). Research, plan and open
 questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
@@ -44,7 +44,7 @@ questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
   `src/formats.rs` and `private/PLAN.md`.
 
 ## To do (next release)
-- Done, unreleased: `Volume::open_volume(image, n)` opens disk `n` in one
+- Done, released in 0.2.0: `Volume::open_volume(image, n)` opens disk `n` in one
   call (makes a raw image two-sided itself when `volumes` says 2; falls back
   to `Volume::open` for a one-disk image). Still to do: drop the
   `open_side` workaround in `apps/edit-coco/src/disk.rs` (Edit CoCo, at
