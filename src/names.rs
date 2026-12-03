@@ -40,7 +40,8 @@ pub(crate) fn split(path: &[u8]) -> Result<([u8; 8], [u8; 3])> {
 }
 
 /// [`split`], plus the checks a name must pass to be given to a new file
-/// or as a file's new name: printable ASCII (lower case too), none of the
+/// or as a file's new name: printable ASCII (lower case too) or a graphics
+/// block (`$80`-`$FF`, which names on real disks have), none of the
 /// characters Disk BASIC uses in file specifications (`:` before a drive
 /// number, `/`, `\\`, `*`, `?` and `"`), and no space at the start or end
 /// of the name or the extension (they would be lost: names are padded with
@@ -49,7 +50,7 @@ pub(crate) fn split_new(path: &[u8]) -> Result<([u8; 8], [u8; 3])> {
     let shown = || String::from_utf8_lossy(path).into_owned();
     if let Some(&bad) = path
         .iter()
-        .find(|&&b| !(0x20..0x7F).contains(&b) || b":/\\*?\"".contains(&b))
+        .find(|&&b| !((0x20..0x7F).contains(&b) || b >= 0x80) || b":/\\*?\"".contains(&b))
     {
         let what = if (0x20..0x7F).contains(&bad) {
             format!("{:?}", bad as char)
@@ -140,6 +141,8 @@ mod tests {
         assert!(split_new(b"lower.txt").is_ok());
         assert!(split_new(b"A B.C D").is_ok());
         assert!(split_new(b"A-B_C.1").is_ok());
+        // Graphics blocks are in names on real disks.
+        assert!(split_new(b"CAF\xC9.\x8F\xFF").is_ok());
         for bad in [
             &b"A:B"[..],
             b"A/B",
@@ -150,7 +153,6 @@ mod tests {
             b"A .TXT",
             b"A. X",
             b"A\x01",
-            b"CAF\xC9",
             b"TOO LONGNAME",
         ] {
             assert!(
