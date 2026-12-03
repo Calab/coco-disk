@@ -11,8 +11,8 @@ checked in XRoar against the real Disk BASIC ROM, the real OS-9 and the
 real DragonDOS ROMs, and ADOS for 80-track and double-sided RS-DOS (sector
 for sector against what they write, DMK tracks included for RS-DOS).
 
-**Status:** work in progress, not yet published. RS-DOS, OS-9 and
-DragonDOS are done. The API may still change before 1.0. Needs Rust
+**Status:** version 0.1.0, on GitHub (not on crates.io yet). RS-DOS, OS-9
+and DragonDOS are done. The API may still change before 1.0. Needs Rust
 1.88 or later.
 
 > **Warning:** use at your own risk. There is no warranty. You are
@@ -21,12 +21,14 @@ DragonDOS are done. The API may still change before 1.0. Needs Rust
 
 ## Using it
 
-Add it to your `Cargo.toml` (once published):
+Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-coco-disk = "0.1"
+coco-disk = { git = "https://github.com/Calab/coco-disk", tag = "v0.1.0" }
 ```
+
+(Once it is on crates.io: `coco-disk = "0.1"`.)
 
 Then:
 
@@ -69,7 +71,7 @@ dates, and `/`-separated directories), and any problems found on the disk.
   DragonDOS, protect and unprotect files;
 - check a name before using it, and say whether a file would fit;
 - format blank disks: RS-DOS with 35, 40 or 80 tracks (and double-sided: each side
-  is a disk of its own, opened with `Volume::open_side`); OS-9 with 35 or 40
+  is a disk of its own: `Volume::volumes` counts them, `Volume::open_side` opens one); OS-9 with 35 or 40
   tracks single-sided, 40 or 80 tracks double-sided, or a hard disk image
   of up to 524,280 sectors; DragonDOS with 40 or 80 tracks, one side or two; in
   any container;

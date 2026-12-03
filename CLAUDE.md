@@ -5,8 +5,9 @@ images and their file systems: RS-DOS (Disk BASIC), OS-9 RBF and
 DragonDOS. Built the same way as cbm-disk (`~/Coding/cbm-disk`) and
 atari-disk (`~/Coding/atari-disk`): same design, new code. Started
 2026-12-02. Licence MIT OR Apache-2.0. Repo: github.com/Calab/coco-disk
-(not published to crates.io until cbm-disk and atari-disk have been updated
-from what was learned here, and published). Research, plan and open
+(0.1.0 released on GitHub 2026-12-02, tag v0.1.0; not on crates.io until
+cbm-disk and atari-disk have been updated from what was learned here, and
+published). Research, plan and open
 questions are in `private/PLAN.md`; disk-format facts go in `src/formats.rs`.
 
 ## Working with Steve

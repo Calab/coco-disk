@@ -600,12 +600,86 @@ impl Volume {
         })
     }
 
+    /// How many disks `image` holds: 2 when it is a double-sided image with an
+    /// RS-DOS disk on each side (see [`Volume::open_side`]), otherwise 1. OS-9 and
+    /// DragonDOS use both sides as one disk, so they count as 1.
+    ///
+    /// A raw image doesn't record its sides, so one that isn't a disk on its own
+    /// is tried as two: each of two sides is a disk of its own only if both
+    /// sides hold an RS-DOS file system.
+    ///
+    /// ```
+    /// use coco_disk::{Container, DiskImage, Layout, Volume};
+    ///
+    /// let two = Volume::format(Layout::RsDosDs35, Container::Raw)?.into_image();
+    /// // Read back from a file, a raw image knows nothing of its sides.
+    /// let two = DiskImage::from_bytes(&two.to_bytes())?;
+    /// assert_eq!(Volume::volumes(&two), 2);
+    /// let one = Volume::format(Layout::RsDos35, Container::Raw)?.into_image();
+    /// assert_eq!(Volume::volumes(&one), 1);
+    /// # Ok::<(), coco_disk::Error>(())
+    /// ```
+    pub fn volumes(image: &DiskImage) -> u32 {
+        if matches!(
+            Self::detect(image),
+            Some(FileSystem::Os9 | FileSystem::DragonDos)
+        ) {
+            return 1;
+        }
+        let Some(two) = Self::two_sided(image) else {
+            return 1;
+        };
+        if rsdos::detect(&two, 0).is_none() || rsdos::detect(&two, 1).is_none() {
+            return 1;
+        }
+        // Both sides could be a disk. A header says what the image is; a raw
+        // image doesn't, and is a disk of one side if that holds RS-DOS, which
+        // is also what a blank double-sided disk looks like.
+        if image.sides() == 2 {
+            return 2;
+        }
+        if rsdos::detect(image, 0).is_none() {
+            return 2;
+        }
+        // Both ways look right: files decide, or on blank disks the size (35,
+        // 40 and 80 tracks are the disks of one side).
+        let has_files = |image: &DiskImage, side: u32| {
+            Self::open_side(image.clone(), side)
+                .and_then(|v| v.list(""))
+                .is_ok_and(|files| !files.is_empty())
+        };
+        if has_files(image, 0) {
+            1
+        } else if has_files(&two, 0)
+            || has_files(&two, 1)
+            || !matches!(image.cylinders(), 35 | 40 | 80)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// `image` as a double-sided one: itself, or (a raw image, which doesn't
+    /// say) a copy with two sides. `None` if it can't have two.
+    fn two_sided(image: &DiskImage) -> Option<DiskImage> {
+        if image.sides() == 2 {
+            return Some(image.clone());
+        }
+        let mut two = image.clone();
+        two.set_sides(2).ok()?;
+        Some(two)
+    }
+
     /// Open the RS-DOS disk on one side of a double-sided image, which is how
     /// most double-sided RS-DOS disks work: each side is a disk of its own, with
     /// its own FAT and directory on track 17 (ADOS makes drive 2 the back of drive 0
     /// and drive 3 the back of drive 1; the sectors of the other side belong to
     /// the other disk, and are [`SectorUse::Outside`] here). [`Volume::open`]
     /// is the same as `open_side(image, 0)` for an RS-DOS disk.
+    ///
+    /// A raw image doesn't record its sides: asking for side 1 of one tries it
+    /// as double-sided.
     ///
     /// Fails with [`Error::UnknownFileSystem`] if that side holds no RS-DOS disk
     /// (OS-9 and DragonDOS use both sides as one disk, so there is no
@@ -624,6 +698,10 @@ impl Volume {
     /// # Ok::<(), coco_disk::Error>(())
     /// ```
     pub fn open_side(image: DiskImage, side: u32) -> Result<Self> {
+        let image = match Self::two_sided(&image) {
+            Some(two) if side > 0 && image.sides() == 1 => two,
+            _ => image,
+        };
         if side >= image.sides() {
             return Err(Error::UnknownFileSystem(format!(
                 "the image has {} side{}, not a side {side}",
@@ -1667,6 +1745,7 @@ mod tests {
         assert!(Volume::open_side(back.image().clone(), 2).is_err());
         let single = DiskImage::new(Container::Raw, 35, 1, 18, 256).unwrap();
         assert!(Volume::open_side(single, 1).is_err());
+        assert_eq!(Volume::volumes(back.image()), 2);
         // One of 80 tracks can be changed (as 40 can): 156 granules.
         let mut vol = Volume::format(Layout::RsDos80, Container::Raw).unwrap();
         assert_eq!(vol.free_granules().unwrap(), 156);
@@ -1770,5 +1849,44 @@ mod tests {
         // An RS-DOS disk has no volume name.
         let rsdos = Volume::open(build(&[])).unwrap();
         assert_eq!(rsdos.volume_name(), None);
+    }
+
+    #[test]
+    fn volumes_counts_the_disks_in_an_image() {
+        let one = |layout, container| Volume::format(layout, container).unwrap().into_image();
+        // Raw images are read back without their sides.
+        let reread = |image: DiskImage| DiskImage::from_bytes(&image.to_bytes()).unwrap();
+        for container in [Container::Raw, Container::Jvc, Container::Vdk] {
+            assert_eq!(
+                Volume::volumes(&reread(one(Layout::RsDosDs35, container))),
+                2,
+                "{container:?}"
+            );
+            assert_eq!(Volume::volumes(&reread(one(Layout::RsDos35, container))), 1);
+            assert_eq!(Volume::volumes(&reread(one(Layout::RsDos80, container))), 1);
+        }
+        assert_eq!(
+            Volume::volumes(&reread(one(Layout::RsDosDs80, Container::Raw))),
+            2
+        );
+        // OS-9 and DragonDOS use both sides as one disk.
+        assert_eq!(
+            Volume::volumes(&reread(one(Layout::Os9Ds40, Container::Raw))),
+            1
+        );
+        // With files on them the disks are told apart too.
+        let text = WriteOptions::rsdos(FileType::Text, true);
+        let mut front = Volume::format(Layout::RsDosDs80, Container::Raw).unwrap();
+        front.write("A.TXT", b"a", &text).unwrap();
+        let mut back = Volume::open_side(front.into_image(), 1).unwrap();
+        back.write("B.TXT", b"b", &text).unwrap();
+        assert_eq!(Volume::volumes(&reread(back.into_image())), 2);
+        let mut single = Volume::format(Layout::RsDos80, Container::Raw).unwrap();
+        single.write("A.TXT", b"a", &text).unwrap();
+        assert_eq!(Volume::volumes(&reread(single.into_image())), 1);
+        // A raw image of two sides opens its back without being told.
+        let two = reread(one(Layout::RsDosDs35, Container::Raw));
+        assert_eq!(two.sides(), 1);
+        assert_eq!(Volume::open_side(two, 1).unwrap().side(), 1);
     }
 }
